@@ -106,6 +106,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fifth"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "framework",
+ "serde",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "first"
 version = "0.1.0"
 dependencies = [
@@ -123,6 +134,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
+]
+
+[[package]]
+name = "fourth"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "framework",
+ "serde",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -407,6 +430,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "second"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "framework",
+ "serde",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "serde"
 version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -483,6 +517,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "sixth"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "framework",
+ "serde",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -520,6 +566,17 @@ name = "sync_wrapper"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
+
+[[package]]
+name = "third"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "framework",
+ "serde",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "thiserror"
