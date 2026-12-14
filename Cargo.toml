@@ -17,6 +17,9 @@ async-trait = "0.1.92"
 serde_urlencoded = "0.7.1"
 thiserror = "2.0.21"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
+schemars = { version = "1", features = ["uuid1"] }
+tower-http = { version = "0.6", features = ["cors"] }
+tracing = "0.1"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

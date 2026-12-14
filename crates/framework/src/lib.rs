@@ -1,12 +1,13 @@
 use std::{
     any::{Any, TypeId},
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fmt,
     future::Future,
     marker::PhantomData,
     net::SocketAddr,
     pin::Pin,
     sync::{Arc, RwLock},
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -16,10 +17,13 @@ use axum::{
     extract::Path as AxumPath,
     http::{Extensions, HeaderMap, Method, Request as HttpRequest, StatusCode},
     response::{IntoResponse, Response},
-    routing::any,
+    routing::{any, get},
 };
+use tower_http::cors::{Any as CorsAny, CorsLayer};
+use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 // ============================================================
@@ -189,36 +193,51 @@ impl OperationResponse {
 
 pub trait IntoOperationResponse {
     fn into_operation_response(self) -> FrameworkResult<OperationResponse>;
+    fn response_spec() -> (u16, Option<Value>) {
+        (200, None)
+    }
 }
 
-impl<T: Serialize> IntoOperationResponse for T {
+impl<T: Serialize + JsonSchema + 'static> IntoOperationResponse for T {
     fn into_operation_response(self) -> FrameworkResult<OperationResponse> {
         let body = serde_json::to_value(self).map_err(|error| {
             FrameworkError::internal(format!("Failed to serialize operation output: {error}"))
         })?;
         Ok(OperationResponse::new(StatusCode::OK, Some(body)))
     }
+
+    fn response_spec() -> (u16, Option<Value>) {
+        (200, schema_for_type::<T>())
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Created<T>(pub T);
 
-impl<T: Serialize> IntoOperationResponse for Created<T> {
+impl<T: Serialize + JsonSchema + 'static> IntoOperationResponse for Created<T> {
     fn into_operation_response(self) -> FrameworkResult<OperationResponse> {
         let mut response = self.0.into_operation_response()?;
         response.status = StatusCode::CREATED;
         Ok(response)
+    }
+
+    fn response_spec() -> (u16, Option<Value>) {
+        (201, schema_for_type::<T>())
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct Accepted<T>(pub T);
 
-impl<T: Serialize> IntoOperationResponse for Accepted<T> {
+impl<T: Serialize + JsonSchema + 'static> IntoOperationResponse for Accepted<T> {
     fn into_operation_response(self) -> FrameworkResult<OperationResponse> {
         let mut response = self.0.into_operation_response()?;
         response.status = StatusCode::ACCEPTED;
         Ok(response)
+    }
+
+    fn response_spec() -> (u16, Option<Value>) {
+        (202, schema_for_type::<T>())
     }
 }
 
@@ -229,16 +248,25 @@ impl IntoOperationResponse for NoContent {
     fn into_operation_response(self) -> FrameworkResult<OperationResponse> {
         Ok(OperationResponse::new(StatusCode::NO_CONTENT, None))
     }
+
+    fn response_spec() -> (u16, Option<Value>) {
+        (204, None)
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct WithStatus<T>(pub StatusCode, pub T);
 
-impl<T: Serialize> IntoOperationResponse for WithStatus<T> {
+impl<T: Serialize + JsonSchema + 'static> IntoOperationResponse for WithStatus<T> {
     fn into_operation_response(self) -> FrameworkResult<OperationResponse> {
         let mut response = self.1.into_operation_response()?;
         response.status = self.0;
         Ok(response)
+    }
+
+    fn response_spec() -> (u16, Option<Value>) {
+        // shortcut: status is dynamic at runtime; docs assume 200. Use Created/NoContent for fixed statuses.
+        (200, schema_for_type::<T>())
     }
 }
 
@@ -275,6 +303,10 @@ impl<R: IntoOperationResponse> IntoOperationResponse for WithHeaders<R> {
             response.headers.insert(name, value);
         }
         Ok(response)
+    }
+
+    fn response_spec() -> (u16, Option<Value>) {
+        R::response_spec()
     }
 }
 
@@ -344,6 +376,8 @@ pub struct Context {
     headers: HeaderMap,
     extensions: Arc<RwLock<Extensions>>,
     state: Arc<StateMap>,
+    cancelled: watch::Receiver<bool>,
+    deadline: Option<tokio::time::Instant>,
 }
 
 impl fmt::Debug for Context {
@@ -363,6 +397,7 @@ impl Context {
     }
 
     fn with_state_map(operation_id: impl Into<String>, state: Arc<StateMap>) -> Self {
+        let (_tx, cancelled) = watch::channel(false);
         Self {
             request_id: Uuid::new_v4(),
             operation_id: operation_id.into(),
@@ -371,6 +406,8 @@ impl Context {
             headers: HeaderMap::new(),
             extensions: Arc::new(RwLock::new(Extensions::new())),
             state,
+            cancelled,
+            deadline: None,
         }
     }
 
@@ -381,6 +418,8 @@ impl Context {
         headers: HeaderMap,
         extensions: Extensions,
         state: Arc<StateMap>,
+        cancelled: watch::Receiver<bool>,
+        deadline: Option<tokio::time::Instant>,
     ) -> Self {
         Self {
             request_id: Uuid::new_v4(),
@@ -390,6 +429,8 @@ impl Context {
             headers,
             extensions: Arc::new(RwLock::new(extensions)),
             state,
+            cancelled,
+            deadline,
         }
     }
 
@@ -461,6 +502,24 @@ impl Context {
             .expect("context state is already shared")
             .insert(value);
         self
+    }
+
+    /// Becomes `true` when the server begins graceful shutdown.
+    pub fn cancelled(&self) -> watch::Receiver<bool> {
+        self.cancelled.clone()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        *self.cancelled.borrow()
+    }
+
+    pub fn deadline(&self) -> Option<tokio::time::Instant> {
+        self.deadline
+    }
+
+    pub fn remaining(&self) -> Option<Duration> {
+        self.deadline
+            .map(|deadline| deadline.saturating_duration_since(tokio::time::Instant::now()))
     }
 }
 
@@ -578,10 +637,31 @@ impl<O: Operation> OperationDef<O> {
 
 type BoxFuture<'a> = Pin<Box<dyn Future<Output = FrameworkResult<OperationResponse>> + Send + 'a>>;
 
+#[derive(Debug, Clone, Serialize)]
+pub struct OperationDoc {
+    pub id: String,
+    pub summary: Option<String>,
+    pub description: Option<String>,
+    pub tags: Vec<String>,
+    pub deprecated: bool,
+    pub hidden: bool,
+    pub method: Option<String>,
+    pub path: Option<String>,
+    pub request_body_schema: Option<Value>,
+    pub query_schema: Option<Value>,
+    pub path_schema: Option<Value>,
+    pub response_status: u16,
+    pub response_schema: Option<Value>,
+    pub input_type: &'static str,
+    pub output_type: &'static str,
+}
+
 trait ErasedOperation: Send + Sync {
     fn info(&self) -> &OperationInfo;
 
     fn http(&self) -> Option<&HttpConfig>;
+
+    fn doc(&self) -> OperationDoc;
 
     fn invoke<'a>(
         &'a self,
@@ -611,6 +691,28 @@ where
 
     fn http(&self) -> Option<&HttpConfig> {
         self.definition.http.as_ref()
+    }
+
+    fn doc(&self) -> OperationDoc {
+        let (request_body_schema, query_schema, path_schema) = O::Input::request_schema();
+        let (response_status, response_schema) = O::Output::response_spec();
+        OperationDoc {
+            id: self.definition.info.id.clone(),
+            summary: self.definition.info.summary.clone(),
+            description: self.definition.info.description.clone(),
+            tags: self.definition.info.tags.clone(),
+            deprecated: self.definition.info.deprecated,
+            hidden: self.definition.info.hidden,
+            method: self.definition.http.as_ref().map(|h| h.method.to_string()),
+            path: self.definition.http.as_ref().map(|h| h.path.clone()),
+            request_body_schema,
+            query_schema,
+            path_schema,
+            response_status,
+            response_schema,
+            input_type: std::any::type_name::<O::Input>(),
+            output_type: std::any::type_name::<O::Output>(),
+        }
     }
 
     fn invoke<'a>(
@@ -662,6 +764,21 @@ impl Application {
             policies: Vec::new(),
             state: StateMap::default(),
         }
+    }
+
+    pub fn operation_docs(&self) -> Vec<OperationDoc> {
+        let mut docs: Vec<OperationDoc> = self
+            .operations
+            .iter()
+            .map(|op| op.doc())
+            .filter(|doc| !doc.hidden)
+            .collect();
+        docs.sort_by(|a, b| a.id.cmp(&b.id));
+        docs
+    }
+
+    pub fn openapi(&self, config: &DocsConfig) -> Value {
+        build_openapi(&self.operation_docs(), config)
     }
 
     pub fn state<T: Send + Sync + 'static>(&mut self, value: T) -> &mut Self {
@@ -765,9 +882,48 @@ impl Default for Application {
 // 11. HTTP SERVER
 // ============================================================
 
+#[derive(Debug, Clone)]
+pub struct DocsConfig {
+    pub title: String,
+    pub version: String,
+    pub openapi_path: String,
+    pub docs_path: String,
+    pub server_url: String,
+}
+
+impl DocsConfig {
+    pub fn new(title: impl Into<String>, version: impl Into<String>) -> Self {
+        Self {
+            title: title.into(),
+            version: version.into(),
+            openapi_path: "/openapi.json".into(),
+            docs_path: "/docs".into(),
+            server_url: "/".into(),
+        }
+    }
+
+    pub fn openapi_path(mut self, path: impl Into<String>) -> Self {
+        self.openapi_path = path.into();
+        self
+    }
+
+    pub fn docs_path(mut self, path: impl Into<String>) -> Self {
+        self.docs_path = path.into();
+        self
+    }
+
+    pub fn server_url(mut self, url: impl Into<String>) -> Self {
+        self.server_url = url.into();
+        self
+    }
+}
+
 pub struct HttpServer {
     app: Application,
     body_limit: usize,
+    docs: Option<DocsConfig>,
+    timeout: Option<Duration>,
+    cors: bool,
 }
 
 impl HttpServer {
@@ -775,6 +931,9 @@ impl HttpServer {
         Self {
             app,
             body_limit: 1024 * 1024,
+            docs: None,
+            timeout: None,
+            cors: false,
         }
     }
 
@@ -783,7 +942,41 @@ impl HttpServer {
         self
     }
 
+    /// Per-request deadline. Exceeding it returns `504 request_timeout`.
+    pub fn timeout(mut self, duration: Duration) -> Self {
+        self.timeout = Some(duration);
+        self
+    }
+
+    pub fn with_docs(mut self, docs: DocsConfig) -> Self {
+        self.docs = Some(docs);
+        self
+    }
+
+    /// Permissive CORS (any origin/method/header). Needed when the docs UI runs on another origin.
+    pub fn cors_permissive(mut self) -> Self {
+        self.cors = true;
+        self
+    }
+
     pub fn router(self) -> Router {
+        let (_tx, cancelled) = watch::channel(false);
+        self.build_router(cancelled)
+    }
+
+    /// Builds the router, then applies `layers` (e.g. CORS, compression).
+    /// For TLS or custom accept, use `router()`/`router_with()` with `axum::serve`.
+    pub fn router_with<F>(self, layers: F) -> Router
+    where
+        F: FnOnce(Router) -> Router,
+    {
+        layers(self.router())
+    }
+
+    fn build_router(self, cancelled: watch::Receiver<bool>) -> Router {
+        let cors = self.cors;
+        let docs = self.docs.clone();
+        let docs_spec = docs.as_ref().map(|cfg| self.openapi_spec(cfg));
         let mut routes: HashMap<String, Vec<Arc<dyn ErasedOperation>>> = HashMap::new();
 
         // Only operations exposed through HTTP are registered.
@@ -796,19 +989,23 @@ impl HttpServer {
         let global_policies = Arc::new(self.app.policies);
         let state = Arc::new(self.app.state);
         let body_limit = self.body_limit;
+        let timeout = self.timeout;
 
         let mut router = Router::new();
 
+        let registered_paths: std::collections::HashSet<String> = routes.keys().cloned().collect();
         for (path, operations) in routes {
             let operations = Arc::new(operations);
             let global_policies = Arc::clone(&global_policies);
             let state = Arc::clone(&state);
+            let cancelled = cancelled.clone();
 
             let handler = move |AxumPath(path_params): AxumPath<HashMap<String, String>>,
                                 request: HttpRequest<AxumBody>| {
                 let operations = Arc::clone(&operations);
                 let global_policies = Arc::clone(&global_policies);
                 let state = Arc::clone(&state);
+                let cancelled = cancelled.clone();
 
                 async move {
                     let (parts, body) = request.into_parts();
@@ -852,34 +1049,391 @@ impl HttpServer {
                         path: path_params,
                     };
 
-                    let operation_id = operation.info().id.clone();
+                    let deadline = timeout.map(|duration| tokio::time::Instant::now() + duration);
                     let ctx = Context::with_request(
-                        operation_id,
+                        operation.info().id.clone(),
                         method,
                         path,
                         headers,
                         extensions,
                         Arc::clone(&state),
+                        cancelled,
+                        deadline,
                     );
+                    let request_id = ctx.request_id;
+                    let operation_id = ctx.operation_id.clone();
+                    let started = tokio::time::Instant::now();
+                    let invoke = operation.invoke(ctx, request, &global_policies);
 
-                    match operation.invoke(ctx, request, &global_policies).await {
+                    let result = match timeout {
+                        Some(duration) => tokio::time::timeout(duration, invoke)
+                            .await
+                            .unwrap_or_else(|_| {
+                                Err(FrameworkError::new(
+                                    504,
+                                    "request_timeout",
+                                    "Request timed out",
+                                ))
+                            }),
+                        None => invoke.await,
+                    };
+
+                    let response = match result {
                         Ok(output) => operation_response(output),
                         Err(error) => error_response(error),
-                    }
+                    };
+                    eprintln!(
+                        "request_id={} operation_id={} status={} elapsed_ms={}",
+                        request_id,
+                        operation_id,
+                        response.status().as_u16(),
+                        started.elapsed().as_millis()
+                    );
+                    response
                 }
             };
 
             router = router.route(&path, any(handler));
         }
 
+        if let (Some(cfg), Some(spec)) = (docs, docs_spec) {
+            let openapi_path = cfg.openapi_path.clone();
+            let docs_path = cfg.docs_path.clone();
+            if registered_paths.contains(&openapi_path) {
+                eprintln!("docs: skipping {} (conflicts with an existing route)", openapi_path);
+            } else {
+                let spec_for_route = spec.clone();
+                router = router.route(
+                    &openapi_path,
+                    get(move || {
+                        let spec = spec_for_route.clone();
+                        async move { (StatusCode::OK, Json(spec)) }
+                    }),
+                );
+            }
+            if registered_paths.contains(&docs_path) {
+                eprintln!("docs: skipping {} (conflicts with an existing route)", docs_path);
+            } else {
+                let openapi_path_for_ui = openapi_path.clone();
+                router = router.route(
+                    &docs_path,
+                    get(move || {
+                        let openapi_path = openapi_path_for_ui.clone();
+                        async move {
+                            (
+                                StatusCode::OK,
+                                [("content-type", "text/html; charset=utf-8")],
+                                docs_html(&openapi_path),
+                            )
+                        }
+                    }),
+                );
+            }
+        }
+
+        if cors {
+            router = router.layer(
+                CorsLayer::new()
+                    .allow_origin(CorsAny)
+                    .allow_methods(CorsAny)
+                    .allow_headers(CorsAny),
+            );
+        }
+
         router
     }
 
+    /// Serves the app. For custom layers/TLS use `router()`/`router_with()` with `axum::serve`.
     pub async fn serve(self, address: SocketAddr) -> std::io::Result<()> {
         let listener = tokio::net::TcpListener::bind(address).await?;
-
         axum::serve(listener, self.router()).await
     }
+
+    /// Serves until `signal` resolves, then stops accepting connections,
+    /// waits for in-flight requests, and marks [`Context::is_cancelled`].
+    pub async fn serve_with_shutdown<F>(
+        self,
+        address: SocketAddr,
+        signal: F,
+    ) -> std::io::Result<()>
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind(address).await?;
+        let (tx, cancelled) = watch::channel(false);
+        let router = self.build_router(cancelled);
+
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                signal.await;
+                let _ = tx.send(true);
+            })
+            .await
+    }
+
+    pub fn openapi_spec(&self, config: &DocsConfig) -> Value {
+        build_openapi(&self.app.operation_docs(), config)
+    }
+}
+
+fn schema_properties(schema: &Value) -> (BTreeMap<String, Value>, std::collections::BTreeSet<String>) {
+    let props = schema
+        .get("properties")
+        .and_then(|v| v.as_object())
+        .map(|o| o.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default();
+    let required = schema
+        .get("required")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    (props, required)
+}
+
+fn rewrite_refs(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::String(r)) = map.get_mut("$ref") {
+                if let Some(name) = r.strip_prefix("#/$defs/") {
+                    *r = format!("#/components/schemas/{name}");
+                }
+            }
+            for v in map.values_mut() {
+                rewrite_refs(v);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                rewrite_refs(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn hoist_schema(schema: &Value, components: &mut BTreeMap<String, Value>) -> Value {
+    let mut v = schema.clone();
+    if let Some(obj) = v.as_object_mut() {
+        if let Some(defs) = obj.remove("$defs").and_then(|d| d.as_object().cloned()) {
+            for (name, mut def) in defs {
+                rewrite_refs(&mut def);
+                // hoist nested defs inside def
+                if let Some(inner) = def.as_object_mut() {
+                    if let Some(nested) = inner.remove("$defs").and_then(|d| d.as_object().cloned()) {
+                        for (n, mut nd) in nested {
+                            rewrite_refs(&mut nd);
+                            components.entry(n).or_insert(nd);
+                        }
+                    }
+                }
+                components.entry(name).or_insert(def);
+            }
+        }
+    }
+    rewrite_refs(&mut v);
+    v
+}
+
+fn schema_component_ref(schema: &Value, components: &mut BTreeMap<String, Value>) -> Value {
+    let v = hoist_schema(schema, components);
+    if let Some(name) = v.get("title").and_then(|t| t.as_str()) {
+        let name = name.to_string();
+        if !components.contains_key(&name) {
+            components.insert(name.clone(), v);
+        }
+        return json!({"$ref": format!("#/components/schemas/{name}")});
+    }
+    v
+}
+
+fn build_openapi(docs: &[OperationDoc], config: &DocsConfig) -> Value {
+    let mut paths: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+    let mut components: BTreeMap<String, Value> = BTreeMap::new();
+    components.insert(
+        "FrameworkError".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "code": {"type": "string"},
+                "message": {"type": "string"}
+            },
+            "required": ["code", "message"]
+        }),
+    );
+
+    for doc in docs.iter().filter(|d| d.path.is_some() && d.method.is_some()) {
+        let path = doc.path.clone().unwrap();
+        let method = doc.method.clone().unwrap().to_lowercase();
+        let mut op = serde_json::Map::new();
+        op.insert("operationId".into(), Value::String(doc.id.clone()));
+        if let Some(summary) = &doc.summary {
+            op.insert("summary".into(), Value::String(summary.clone()));
+        }
+        if let Some(description) = &doc.description {
+            op.insert("description".into(), Value::String(description.clone()));
+        }
+        if !doc.tags.is_empty() {
+            op.insert(
+                "tags".into(),
+                Value::Array(doc.tags.iter().cloned().map(Value::String).collect()),
+            );
+        }
+        if doc.deprecated {
+            op.insert("deprecated".into(), Value::Bool(true));
+        }
+
+        let mut params: Vec<Value> = Vec::new();
+        if let Some(schema) = &doc.path_schema {
+            let schema = hoist_schema(schema, &mut components);
+            let (props, required) = schema_properties(&schema);
+            for seg in path.split('/') {
+                if let Some(name) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                    let sch = props.get(name).cloned().unwrap_or_else(|| json!({"type":"string"}));
+                    params.push(json!({
+                        "name": name,
+                        "in": "path",
+                        "required": true,
+                        "schema": sch
+                    }));
+                }
+            }
+            for (name, sch) in &props {
+                if !path.contains(&format!("{{{name}}}")) {
+                    params.push(json!({"name": name, "in": "path", "required": required.contains(name), "schema": sch}));
+                }
+            }
+        }
+        if let Some(schema) = &doc.query_schema {
+            let schema = hoist_schema(schema, &mut components);
+            let (props, required) = schema_properties(&schema);
+            for (name, sch) in props {
+                params.push(json!({
+                    "name": name,
+                    "in": "query",
+                    "required": required.contains(&name),
+                    "schema": sch
+                }));
+            }
+        }
+        if !params.is_empty() {
+            op.insert("parameters".into(), Value::Array(params));
+        }
+
+        if let Some(schema) = &doc.request_body_schema {
+            let schema = schema_component_ref(schema, &mut components);
+            op.insert(
+                "requestBody".into(),
+                json!({
+                    "required": true,
+                    "content": { "application/json": { "schema": schema } }
+                }),
+            );
+        }
+
+        let mut responses = serde_json::Map::new();
+        let status = doc.response_status.to_string();
+        let mut ok = serde_json::Map::new();
+        ok.insert("description".into(), Value::String("Success".into()));
+        if let Some(schema) = &doc.response_schema {
+            let schema = schema_component_ref(schema, &mut components);
+            ok.insert("content".into(), json!({"application/json": {"schema": schema}}));
+        }
+        responses.insert(status, Value::Object(ok));
+        responses.insert("400".into(), json!({"description": "Bad request", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FrameworkError"}}}}));
+        responses.insert("500".into(), json!({"description": "Internal error", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FrameworkError"}}}}));
+        op.insert("responses".into(), Value::Object(responses));
+
+        paths.entry(path).or_default().insert(method, Value::Object(op));
+    }
+
+    json!({
+        "openapi": "3.1.0",
+        "info": {"title": config.title, "version": config.version},
+        "servers": [{"url": config.server_url}],
+        "paths": paths,
+        "components": { "schemas": components }
+    })
+}
+
+pub fn render_openapi_json(docs: &[OperationDoc], config: &DocsConfig) -> String {
+    serde_json::to_string_pretty(&build_openapi(docs, config)).unwrap_or_else(|_| "{}".into())
+}
+
+pub struct DocsServer {
+    spec: Value,
+    docs_path: String,
+    openapi_path: String,
+}
+
+impl DocsServer {
+    pub fn new(spec: Value) -> Self {
+        Self {
+            spec,
+            docs_path: "/docs".into(),
+            openapi_path: "/openapi.json".into(),
+        }
+    }
+
+    pub fn docs_path(mut self, path: impl Into<String>) -> Self {
+        self.docs_path = path.into();
+        self
+    }
+
+    pub fn openapi_path(mut self, path: impl Into<String>) -> Self {
+        self.openapi_path = path.into();
+        self
+    }
+
+    pub fn router(self) -> Router {
+        let spec = self.spec;
+        let openapi_path = self.openapi_path;
+        let docs_path = self.docs_path;
+        let spec_for_route = spec.clone();
+        let openapi_for_ui = openapi_path.clone();
+        Router::new()
+            .route(
+                &openapi_path,
+                any(move || {
+                    let spec = spec_for_route.clone();
+                    async move { (StatusCode::OK, Json(spec)) }
+                }),
+            )
+            .route(
+                &docs_path,
+                any(move || {
+                    let openapi = openapi_for_ui.clone();
+                    async move {
+                        (
+                            StatusCode::OK,
+                            [("content-type", "text/html; charset=utf-8")],
+                            docs_html(&openapi),
+                        )
+                    }
+                }),
+            )
+    }
+
+    /// Serves the app. For custom layers/TLS use `router()`/`router_with()` with `axum::serve`.
+    pub async fn serve(self, address: SocketAddr) -> std::io::Result<()> {
+        let listener = tokio::net::TcpListener::bind(address).await?;
+        axum::serve(listener, self.router()).await
+    }
+}
+
+fn docs_html(openapi_path: &str) -> String {
+    format!(r#"<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>API Docs</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <style>body{{margin:0}}</style>
+  </head>
+  <body>
+    <script id="api-reference" data-url="{openapi_path}"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
+  </body>
+</html>"#)
 }
 
 // ============================================================
@@ -887,7 +1441,7 @@ impl HttpServer {
 // ============================================================
 
 /// Placeholder for a request source that an operation does not read.
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema)]
 pub struct Empty {}
 
 /// A request split by source. Every field is deserialized from exactly
@@ -934,16 +1488,26 @@ pub struct RequestParts {
     pub path: HashMap<String, String>,
 }
 
+fn schema_for_type<T: JsonSchema + 'static>() -> Option<Value> {
+    if std::any::TypeId::of::<T>() == std::any::TypeId::of::<Empty>() {
+        return None;
+    }
+    serde_json::to_value(schema_for!(T)).ok()
+}
+
 /// Deserializes a typed [`Request`] from its raw sources.
 pub trait FromRequest: Sized {
     fn from_request(parts: RequestParts) -> FrameworkResult<Self>;
+    fn request_schema() -> (Option<Value>, Option<Value>, Option<Value>) {
+        (None, None, None)
+    }
 }
 
 impl<B, Q, P> FromRequest for Request<B, Q, P>
 where
-    B: DeserializeOwned,
-    Q: DeserializeOwned,
-    P: DeserializeOwned,
+    B: DeserializeOwned + JsonSchema + 'static,
+    Q: DeserializeOwned + JsonSchema + 'static,
+    P: DeserializeOwned + JsonSchema + 'static,
 {
     fn from_request(parts: RequestParts) -> FrameworkResult<Self> {
         // An absent body is treated as an empty JSON object so that
@@ -970,6 +1534,14 @@ where
         })?;
 
         Ok(Request { body, query, path })
+    }
+
+    fn request_schema() -> (Option<Value>, Option<Value>, Option<Value>) {
+        (
+            schema_for_type::<B>(),
+            schema_for_type::<Q>(),
+            schema_for_type::<P>(),
+        )
     }
 }
 
@@ -1010,11 +1582,13 @@ fn error_response(error: FrameworkError) -> Response {
 
 pub mod prelude {
     pub use crate::{
-        Accepted, Application, Body, BodyPath, BodyQuery, Context, Created, Empty, FrameworkError,
-        FrameworkResult, FromRequest, Handler, HttpMethod, HttpServer, IntoOperationResponse,
-        NoContent, Operation, OperationDef, OperationInfo, OperationResponse, Path, Principal,
-        Query, QueryPath, Request, RequestParts, Tenant, WithHeaders, WithStatus, policy,
+        Accepted, Application, Body, BodyPath, BodyQuery, Context, Created, DocsConfig, DocsServer,
+        Empty, FrameworkError, FrameworkResult, FromRequest, Handler, HttpMethod, HttpServer,
+        IntoOperationResponse, NoContent, Operation, OperationDef, OperationDoc, OperationInfo,
+        OperationResponse, Path, Principal, Query, QueryPath, Request, RequestParts, Tenant,
+        WithHeaders, WithStatus, policy,
     };
+    pub use schemars::JsonSchema;
 }
 
 #[cfg(test)]
@@ -1024,10 +1598,10 @@ mod tests {
 
     struct Echo;
 
-    #[derive(Deserialize)]
+    #[derive(Deserialize, JsonSchema)]
     struct EchoInput {}
 
-    #[derive(Serialize)]
+    #[derive(Serialize, JsonSchema)]
     struct EchoOutput {}
 
     impl Operation for Echo {
@@ -1079,6 +1653,7 @@ mod tests {
     fn context_exposes_request_data_and_identity() {
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Bearer token".parse().unwrap());
+        let (_tx, cancelled) = watch::channel(false);
 
         let ctx = Context::with_request(
             "items.get",
@@ -1087,6 +1662,8 @@ mod tests {
             headers,
             Extensions::new(),
             Arc::new(StateMap::default()),
+            cancelled,
+            None,
         );
 
         assert_eq!(ctx.method(), &Method::POST);
@@ -1100,35 +1677,59 @@ mod tests {
         assert_eq!(ctx.principal().unwrap().as_str(), "user-1");
         assert_eq!(ctx.tenant().unwrap().as_str(), "acme");
         assert_eq!(ctx.extension::<u64>(), Some(42));
+        assert!(!ctx.is_cancelled());
     }
 
-    #[derive(Debug, Deserialize)]
+    #[test]
+    fn context_cancellation_and_deadline() {
+        let (tx, cancelled) = watch::channel(false);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        let ctx = Context::with_request(
+            "items.get",
+            Method::GET,
+            "/".into(),
+            HeaderMap::new(),
+            Extensions::new(),
+            Arc::new(StateMap::default()),
+            cancelled,
+            Some(deadline),
+        );
+
+        assert!(!ctx.is_cancelled());
+        assert_eq!(ctx.deadline(), Some(deadline));
+        assert!(ctx.remaining().unwrap() <= Duration::from_secs(60));
+
+        let _ = tx.send(true);
+        assert!(ctx.is_cancelled());
+    }
+
+    #[derive(Debug, Deserialize, JsonSchema)]
     struct SearchQuery {
         limit: Option<usize>,
         in_stock: Option<bool>,
     }
 
-    #[derive(Debug, Deserialize)]
+    #[derive(Debug, Deserialize, JsonSchema)]
     struct NumericBody {
         limit: usize,
     }
 
-    #[derive(Debug, Deserialize)]
+    #[derive(Debug, Deserialize, JsonSchema)]
     struct SkuQuery {
         sku: Option<String>,
     }
 
-    #[derive(Debug, Deserialize)]
+    #[derive(Debug, Deserialize, JsonSchema)]
     struct BodyA {
         a: i32,
     }
 
-    #[derive(Debug, Deserialize)]
+    #[derive(Debug, Deserialize, JsonSchema)]
     struct QueryA {
         a: Option<i32>,
     }
 
-    #[derive(Debug, Deserialize)]
+    #[derive(Debug, Deserialize, JsonSchema)]
     struct IdPath {
         id: usize,
     }
