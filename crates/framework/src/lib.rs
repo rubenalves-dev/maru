@@ -1,6 +1,7 @@
 use std::{
     any::{Any, TypeId},
     collections::{BTreeMap, HashMap},
+    error::Error as StdError,
     fmt,
     future::Future,
     marker::PhantomData,
@@ -15,15 +16,17 @@ use axum::{
     Json, Router,
     body::{Body as AxumBody, to_bytes},
     extract::Path as AxumPath,
-    http::{Extensions, HeaderMap, Method, Request as HttpRequest, StatusCode},
+    http::{
+        Extensions, HeaderMap, HeaderName, HeaderValue, Method, Request as HttpRequest, StatusCode,
+    },
     response::{IntoResponse, Response},
     routing::{any, get},
 };
-use tower_http::cors::{Any as CorsAny, CorsLayer};
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::{Map as JsonMap, Value, json};
 use tokio::sync::watch;
+use tower_http::cors::{Any as CorsAny, CorsLayer};
 use uuid::Uuid;
 
 // ============================================================
@@ -38,6 +41,10 @@ pub struct FrameworkError {
     pub status: u16,
     pub code: String,
     pub message: String,
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+    pub details: JsonMap<String, Value>,
+    #[source]
+    pub source: Option<Box<dyn StdError + Send + Sync>>,
 }
 
 impl FrameworkError {
@@ -46,6 +53,9 @@ impl FrameworkError {
             status,
             code: code.into(),
             message: message.into(),
+            headers: Vec::new(),
+            details: JsonMap::new(),
+            source: None,
         }
     }
 
@@ -65,14 +75,98 @@ impl FrameworkError {
         Self::new(404, "not_found", message)
     }
 
+    pub fn conflict(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(409, code, message)
+    }
+
+    pub fn unprocessable_entity(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(422, code, message)
+    }
+
+    pub fn too_many_requests(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(429, code, message)
+    }
+
+    pub fn gateway_timeout(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(504, code, message)
+    }
+
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(500, "internal_error", message)
+    }
+
+    pub fn validation_errors<I, F, M>(errors: I) -> Self
+    where
+        I: IntoIterator<Item = (F, M)>,
+        F: Into<String>,
+        M: Into<String>,
+    {
+        let errors = errors
+            .into_iter()
+            .map(|(field, message)| json!({ "field": field.into(), "message": message.into() }))
+            .collect();
+        Self::unprocessable_entity("validation_failed", "Validation failed")
+            .detail("errors", Value::Array(errors))
+    }
+
+    pub fn header(self, name: &str, value: &str) -> FrameworkResult<Self> {
+        let name: HeaderName = name.parse().map_err(|error| {
+            Self::internal(format!("Invalid error header name: {error}")).caused_by(error)
+        })?;
+        let value = HeaderValue::from_str(value).map_err(|error| {
+            Self::internal(format!("Invalid error header value: {error}")).caused_by(error)
+        })?;
+        Ok(self.with_header(name, value))
+    }
+
+    pub fn with_header(mut self, name: HeaderName, value: HeaderValue) -> Self {
+        self.headers.push((name, value));
+        self
+    }
+
+    pub fn detail(mut self, key: impl Into<String>, value: Value) -> Self {
+        self.details.insert(key.into(), value);
+        self
+    }
+
+    pub fn caused_by(mut self, source: impl StdError + Send + Sync + 'static) -> Self {
+        self.source = Some(Box::new(source));
+        self
+    }
+}
+
+impl IntoResponse for FrameworkError {
+    fn into_response(self) -> Response {
+        let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let mut body = self.details;
+        body.insert("code".into(), Value::String(self.code));
+        body.insert("message".into(), Value::String(self.message));
+
+        let mut response = (status, Json(Value::Object(body))).into_response();
+        response.headers_mut().extend(self.headers);
+        response
     }
 }
 
 // ============================================================
 // 2. OPERATION METADATA
 // ============================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OperationKind {
+    Command,
+    Query,
+}
+
+impl fmt::Display for OperationKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Command => "command",
+            Self::Query => "query",
+        })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct OperationInfo {
@@ -82,6 +176,8 @@ pub struct OperationInfo {
     pub tags: Vec<String>,
     pub deprecated: bool,
     pub hidden: bool,
+    pub kind: OperationKind,
+    pub is_public: bool,
 }
 
 impl OperationInfo {
@@ -93,6 +189,8 @@ impl OperationInfo {
             tags: Vec::new(),
             deprecated: false,
             hidden: false,
+            kind: OperationKind::Command,
+            is_public: false,
         }
     }
 
@@ -189,25 +287,51 @@ impl OperationResponse {
             body,
         }
     }
+
+    pub fn json<T: Serialize>(status: StatusCode, body: &T) -> FrameworkResult<Self> {
+        let body = serde_json::to_value(body).map_err(|error| {
+            FrameworkError::internal(format!("Failed to serialize response body: {error}"))
+                .caused_by(error)
+        })?;
+        Ok(Self::new(status, Some(body)))
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResponseSpec {
+    pub status: u16,
+    pub description: String,
+    pub schema: Option<Value>,
+}
+
+impl ResponseSpec {
+    pub fn new(status: u16, description: impl Into<String>, schema: Option<Value>) -> Self {
+        Self {
+            status,
+            description: description.into(),
+            schema,
+        }
+    }
+
+    pub fn json<T: JsonSchema + 'static>(status: u16, description: impl Into<String>) -> Self {
+        Self::new(status, description, schema_for_type::<T>())
+    }
 }
 
 pub trait IntoOperationResponse {
     fn into_operation_response(self) -> FrameworkResult<OperationResponse>;
-    fn response_spec() -> (u16, Option<Value>) {
-        (200, None)
+    fn response_specs() -> Vec<ResponseSpec> {
+        vec![ResponseSpec::new(200, "Success", None)]
     }
 }
 
 impl<T: Serialize + JsonSchema + 'static> IntoOperationResponse for T {
     fn into_operation_response(self) -> FrameworkResult<OperationResponse> {
-        let body = serde_json::to_value(self).map_err(|error| {
-            FrameworkError::internal(format!("Failed to serialize operation output: {error}"))
-        })?;
-        Ok(OperationResponse::new(StatusCode::OK, Some(body)))
+        OperationResponse::json(StatusCode::OK, &self)
     }
 
-    fn response_spec() -> (u16, Option<Value>) {
-        (200, schema_for_type::<T>())
+    fn response_specs() -> Vec<ResponseSpec> {
+        vec![ResponseSpec::new(200, "Success", schema_for_type::<T>())]
     }
 }
 
@@ -216,13 +340,11 @@ pub struct Created<T>(pub T);
 
 impl<T: Serialize + JsonSchema + 'static> IntoOperationResponse for Created<T> {
     fn into_operation_response(self) -> FrameworkResult<OperationResponse> {
-        let mut response = self.0.into_operation_response()?;
-        response.status = StatusCode::CREATED;
-        Ok(response)
+        OperationResponse::json(StatusCode::CREATED, &self.0)
     }
 
-    fn response_spec() -> (u16, Option<Value>) {
-        (201, schema_for_type::<T>())
+    fn response_specs() -> Vec<ResponseSpec> {
+        vec![ResponseSpec::new(201, "Created", schema_for_type::<T>())]
     }
 }
 
@@ -231,13 +353,11 @@ pub struct Accepted<T>(pub T);
 
 impl<T: Serialize + JsonSchema + 'static> IntoOperationResponse for Accepted<T> {
     fn into_operation_response(self) -> FrameworkResult<OperationResponse> {
-        let mut response = self.0.into_operation_response()?;
-        response.status = StatusCode::ACCEPTED;
-        Ok(response)
+        OperationResponse::json(StatusCode::ACCEPTED, &self.0)
     }
 
-    fn response_spec() -> (u16, Option<Value>) {
-        (202, schema_for_type::<T>())
+    fn response_specs() -> Vec<ResponseSpec> {
+        vec![ResponseSpec::new(202, "Accepted", schema_for_type::<T>())]
     }
 }
 
@@ -249,24 +369,8 @@ impl IntoOperationResponse for NoContent {
         Ok(OperationResponse::new(StatusCode::NO_CONTENT, None))
     }
 
-    fn response_spec() -> (u16, Option<Value>) {
-        (204, None)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct WithStatus<T>(pub StatusCode, pub T);
-
-impl<T: Serialize + JsonSchema + 'static> IntoOperationResponse for WithStatus<T> {
-    fn into_operation_response(self) -> FrameworkResult<OperationResponse> {
-        let mut response = self.1.into_operation_response()?;
-        response.status = self.0;
-        Ok(response)
-    }
-
-    fn response_spec() -> (u16, Option<Value>) {
-        // shortcut: status is dynamic at runtime; docs assume 200. Use Created/NoContent for fixed statuses.
-        (200, schema_for_type::<T>())
+    fn response_specs() -> Vec<ResponseSpec> {
+        vec![ResponseSpec::new(204, "No content", None)]
     }
 }
 
@@ -294,19 +398,21 @@ impl<R: IntoOperationResponse> IntoOperationResponse for WithHeaders<R> {
     fn into_operation_response(self) -> FrameworkResult<OperationResponse> {
         let mut response = self.inner.into_operation_response()?;
         for (name, value) in self.headers {
-            let name: axum::http::header::HeaderName = name.parse().map_err(|error| {
+            let name: HeaderName = name.parse().map_err(|error| {
                 FrameworkError::internal(format!("Invalid response header name: {error}"))
+                    .caused_by(error)
             })?;
-            let value = axum::http::HeaderValue::from_str(&value).map_err(|error| {
+            let value = HeaderValue::from_str(&value).map_err(|error| {
                 FrameworkError::internal(format!("Invalid response header value: {error}"))
+                    .caused_by(error)
             })?;
             response.headers.insert(name, value);
         }
         Ok(response)
     }
 
-    fn response_spec() -> (u16, Option<Value>) {
-        R::response_spec()
+    fn response_specs() -> Vec<ResponseSpec> {
+        R::response_specs()
     }
 }
 
@@ -539,15 +645,27 @@ where
 // 7. MIDDLEWARE / POLICIES
 // ============================================================
 
-pub type Policy = Arc<
-    dyn for<'a> Fn(
-            &'a OperationInfo,
-            &'a Context,
-        ) -> Pin<Box<dyn Future<Output = FrameworkResult<()>> + Send + 'a>>
-        + Send
-        + Sync,
->;
+type BoxFuture<'a> = Pin<Box<dyn Future<Output = FrameworkResult<OperationResponse>> + Send + 'a>>;
 
+/// Continuation: run the rest of the chain (remaining middleware + handler).
+pub type Next<'a> = Box<dyn FnOnce(Context) -> BoxFuture<'a> + Send + 'a>;
+
+/// Around-middleware. Receives the context and a `next` continuation.
+/// May run code before/after `next`, inspect or replace the result, or short-circuit.
+pub type Middleware =
+    Arc<dyn for<'a> Fn(&'a OperationInfo, Context, Next<'a>) -> BoxFuture<'a> + Send + Sync>;
+
+/// Back-compat alias: a before-only policy is a middleware that short-circuits on error.
+pub type Policy = Middleware;
+
+pub fn middleware<F>(f: F) -> Middleware
+where
+    F: for<'a> Fn(&'a OperationInfo, Context, Next<'a>) -> BoxFuture<'a> + Send + Sync + 'static,
+{
+    Arc::new(f)
+}
+
+/// A before-hook. Runs before the handler; returning `Err` short-circuits.
 pub fn policy<F>(f: F) -> Policy
 where
     F: for<'a> Fn(
@@ -558,7 +676,85 @@ where
         + Sync
         + 'static,
 {
-    Arc::new(f)
+    let f = Arc::new(f);
+    middleware(move |info, ctx, next| {
+        let f = f.clone();
+        Box::pin(async move {
+            f(info, &ctx).await?;
+            next(ctx).await
+        })
+    })
+}
+
+/// Adds `x-request-id` to every response (success or error).
+pub fn request_id_middleware() -> Middleware {
+    middleware(|_info, ctx, next| {
+        let request_id = ctx.request_id.to_string();
+        Box::pin(async move {
+            let mut result = next(ctx).await;
+            if let Ok(value) = HeaderValue::from_str(&request_id) {
+                match &mut result {
+                    Ok(response) => {
+                        response.headers.insert("x-request-id", value);
+                    }
+                    Err(error) => {
+                        error.headers.push((HeaderName::from_static("x-request-id"), value));
+                    }
+                }
+            }
+            result
+        })
+    })
+}
+
+/// Logs each operation with status and elapsed time to stderr.
+pub fn log_middleware() -> Middleware {
+    middleware(|info, ctx, next| {
+        let operation_id = info.id.clone();
+        let method = ctx.method().to_string();
+        let path = ctx.path().to_string();
+        let request_id = ctx.request_id;
+        Box::pin(async move {
+            let started = tokio::time::Instant::now();
+            let result = next(ctx).await;
+            let elapsed_ms = started.elapsed().as_millis();
+            match &result {
+                Ok(response) => eprintln!(
+                    "request_id={request_id} operation={operation_id} method={method} path={path} status={} elapsed_ms={elapsed_ms}",
+                    response.status.as_u16()
+                ),
+                Err(error) => eprintln!(
+                    "request_id={request_id} operation={operation_id} method={method} path={path} status={} code={} elapsed_ms={elapsed_ms}",
+                    error.status, error.code
+                ),
+            }
+            result
+        })
+    })
+}
+
+/// Rejects requests without an authenticated principal.
+pub fn require_authenticated() -> Policy {
+    policy(|_info, ctx| {
+        Box::pin(async move {
+            if ctx.principal().is_none() {
+                return Err(FrameworkError::unauthorized("Authentication required"));
+            }
+            Ok(())
+        })
+    })
+}
+
+/// Rejects requests without a tenant.
+pub fn require_tenant() -> Policy {
+    policy(|_info, ctx| {
+        Box::pin(async move {
+            if ctx.tenant().is_none() {
+                return Err(FrameworkError::bad_request("Tenant is required"));
+            }
+            Ok(())
+        })
+    })
 }
 
 // ============================================================
@@ -568,7 +764,9 @@ where
 pub struct OperationDef<O: Operation> {
     pub info: OperationInfo,
     pub http: Option<HttpConfig>,
-    pub policies: Vec<Policy>,
+    pub middlewares: Vec<Middleware>,
+    pub responses: Vec<ResponseSpec>,
+    pub security: Vec<String>,
     marker: PhantomData<fn() -> O>,
 }
 
@@ -577,7 +775,9 @@ impl<O: Operation> OperationDef<O> {
         Self {
             info: OperationInfo::new(id),
             http: None,
-            policies: Vec::new(),
+            middlewares: Vec::new(),
+            responses: Vec::new(),
+            security: Vec::new(),
             marker: PhantomData,
         }
     }
@@ -615,6 +815,13 @@ impl<O: Operation> OperationDef<O> {
         self
     }
 
+    /// Around-middleware: can inspect/replace the result and run code after the handler.
+    pub fn middleware(mut self, mw: Middleware) -> Self {
+        self.middlewares.push(mw);
+        self
+    }
+
+    /// Before-only hook (back-compat). Returning `Err` short-circuits.
     pub fn policy<F>(mut self, f: F) -> Self
     where
         F: for<'a> Fn(
@@ -626,7 +833,34 @@ impl<O: Operation> OperationDef<O> {
             + Sync
             + 'static,
     {
-        self.policies.push(policy(f));
+        self.middlewares.push(policy(f));
+        self
+    }
+
+    pub fn response(mut self, status: u16, description: impl Into<String>) -> Self {
+        self.responses
+            .push(ResponseSpec::new(status, description, None));
+        self
+    }
+
+    pub fn response_schema<T: JsonSchema + 'static>(
+        mut self,
+        status: u16,
+        description: impl Into<String>,
+    ) -> Self {
+        self.responses.push(ResponseSpec::new(
+            status,
+            description,
+            schema_for_type::<T>(),
+        ));
+        self
+    }
+
+    pub fn secured_by(mut self, scheme: impl Into<String>) -> Self {
+        let scheme = scheme.into();
+        if !self.security.iter().any(|s| s == &scheme) {
+            self.security.push(scheme);
+        }
         self
     }
 }
@@ -634,8 +868,6 @@ impl<O: Operation> OperationDef<O> {
 // ============================================================
 // 9. TYPE-ERASED OPERATION REGISTRY
 // ============================================================
-
-type BoxFuture<'a> = Pin<Box<dyn Future<Output = FrameworkResult<OperationResponse>> + Send + 'a>>;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct OperationDoc {
@@ -645,13 +877,15 @@ pub struct OperationDoc {
     pub tags: Vec<String>,
     pub deprecated: bool,
     pub hidden: bool,
+    pub kind: OperationKind,
+    pub is_public: bool,
     pub method: Option<String>,
     pub path: Option<String>,
     pub request_body_schema: Option<Value>,
     pub query_schema: Option<Value>,
     pub path_schema: Option<Value>,
-    pub response_status: u16,
-    pub response_schema: Option<Value>,
+    pub responses: Vec<ResponseSpec>,
+    pub security: Vec<String>,
     pub input_type: &'static str,
     pub output_type: &'static str,
 }
@@ -667,7 +901,7 @@ trait ErasedOperation: Send + Sync {
         &'a self,
         ctx: Context,
         parts: RequestParts,
-        global_policies: &'a [Policy],
+        global_middleware: &'a [Middleware],
     ) -> BoxFuture<'a>;
 }
 
@@ -695,7 +929,16 @@ where
 
     fn doc(&self) -> OperationDoc {
         let (request_body_schema, query_schema, path_schema) = O::Input::request_schema();
-        let (response_status, response_schema) = O::Output::response_spec();
+        let mut responses = O::Output::response_specs();
+        responses.extend(self.definition.responses.clone());
+        if responses.is_empty() {
+            responses.push(ResponseSpec::new(200, "Success", None));
+        }
+        let mut security = self.definition.security.clone();
+        if !self.definition.info.is_public && security.is_empty() {
+            // Back-compat: protected ops without explicit scheme fall back to global security.
+            security.push("__global__".into());
+        }
         OperationDoc {
             id: self.definition.info.id.clone(),
             summary: self.definition.info.summary.clone(),
@@ -703,13 +946,15 @@ where
             tags: self.definition.info.tags.clone(),
             deprecated: self.definition.info.deprecated,
             hidden: self.definition.info.hidden,
+            kind: self.definition.info.kind,
+            is_public: self.definition.info.is_public,
             method: self.definition.http.as_ref().map(|h| h.method.to_string()),
             path: self.definition.http.as_ref().map(|h| h.path.clone()),
             request_body_schema,
             query_schema,
             path_schema,
-            response_status,
-            response_schema,
+            responses,
+            security,
             input_type: std::any::type_name::<O::Input>(),
             output_type: std::any::type_name::<O::Output>(),
         }
@@ -719,27 +964,32 @@ where
         &'a self,
         ctx: Context,
         parts: RequestParts,
-        global_policies: &'a [Policy],
+        global_middleware: &'a [Middleware],
     ) -> BoxFuture<'a> {
-        Box::pin(async move {
-            // Global middleware first.
-            for middleware in global_policies {
-                middleware(&self.definition.info, &ctx).await?;
-            }
+        let info = &self.definition.info;
 
-            // Operation-specific middleware.
-            for middleware in &self.definition.policies {
-                middleware(&self.definition.info, &ctx).await?;
-            }
+        // Core handler: parse request, run handler, convert to response.
+        let handler: Next<'a> = Box::new(move |ctx: Context| {
+            Box::pin(async move {
+                let input = O::Input::from_request(parts)?;
+                let output = self.handler.handle(&ctx, input).await?;
+                output.into_operation_response()
+            })
+        });
 
-            // Deserialize each request source into its typed slot.
-            let input = O::Input::from_request(parts)?;
-
-            // Execute strongly typed handler.
-            let output = self.handler.handle(&ctx, input).await?;
-
-            output.into_operation_response()
-        })
+        // Fold middleware around the handler: global outermost, operation innermost.
+        let mut next = handler;
+        for mw in self.definition.middlewares.iter().rev() {
+            let mw = mw.clone();
+            let inner = next;
+            next = Box::new(move |ctx: Context| mw(info, ctx, inner));
+        }
+        for mw in global_middleware.iter().rev() {
+            let mw = mw.clone();
+            let inner = next;
+            next = Box::new(move |ctx: Context| mw(info, ctx, inner));
+        }
+        next(ctx)
     }
 }
 
@@ -751,7 +1001,7 @@ pub struct Application {
     operations: Vec<Arc<dyn ErasedOperation>>,
     operation_ids: HashMap<String, ()>,
     http_routes: HashMap<(HttpMethod, String), String>,
-    policies: Vec<Policy>,
+    middlewares: Vec<Middleware>,
     state: StateMap,
 }
 
@@ -761,7 +1011,7 @@ impl Application {
             operations: Vec::new(),
             operation_ids: HashMap::new(),
             http_routes: HashMap::new(),
-            policies: Vec::new(),
+            middlewares: Vec::new(),
             state: StateMap::default(),
         }
     }
@@ -786,6 +1036,19 @@ impl Application {
         self
     }
 
+    /// Global around-middleware (outermost). Can inspect/mutate the result.
+    pub fn around<F>(&mut self, f: F) -> &mut Self
+    where
+        F: for<'a> Fn(&'a OperationInfo, Context, Next<'a>) -> BoxFuture<'a>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.middlewares.push(middleware(f));
+        self
+    }
+
+    /// Global before-hook (back-compat). Runs before every operation; `Err` short-circuits.
     pub fn middleware<F>(&mut self, f: F) -> &mut Self
     where
         F: for<'a> Fn(
@@ -797,7 +1060,7 @@ impl Application {
             + Sync
             + 'static,
     {
-        self.policies.push(policy(f));
+        self.middlewares.push(policy(f));
         self
     }
 
@@ -810,7 +1073,7 @@ impl Application {
         O: Operation,
         H: Handler<O>,
     {
-        self.register(definition, handler)
+        self.register(definition, handler, OperationKind::Command, false)
     }
 
     pub fn query<O, H>(
@@ -822,10 +1085,10 @@ impl Application {
         O: Operation,
         H: Handler<O>,
     {
-        self.register(definition, handler)
+        self.register(definition, handler, OperationKind::Query, false)
     }
 
-    fn register<O, H>(
+    pub fn public_command<O, H>(
         &mut self,
         definition: OperationDef<O>,
         handler: H,
@@ -834,11 +1097,40 @@ impl Application {
         O: Operation,
         H: Handler<O>,
     {
+        self.register(definition, handler, OperationKind::Command, true)
+    }
+
+    pub fn public_query<O, H>(
+        &mut self,
+        definition: OperationDef<O>,
+        handler: H,
+    ) -> FrameworkResult<&mut Self>
+    where
+        O: Operation,
+        H: Handler<O>,
+    {
+        self.register(definition, handler, OperationKind::Query, true)
+    }
+
+    fn register<O, H>(
+        &mut self,
+        mut definition: OperationDef<O>,
+        handler: H,
+        kind: OperationKind,
+        is_public: bool,
+    ) -> FrameworkResult<&mut Self>
+    where
+        O: Operation,
+        H: Handler<O>,
+    {
         let id = definition.info.id.clone();
+        validate_operation_id(&id)?;
+
+        definition.info.kind = kind;
+        definition.info.is_public = is_public;
 
         if self.operation_ids.contains_key(&id) {
-            return Err(FrameworkError::new(
-                409,
+            return Err(FrameworkError::conflict(
                 "duplicate_operation",
                 format!("Operation '{id}' is already registered"),
             ));
@@ -848,8 +1140,7 @@ impl Application {
             let route = (http.method, http.path.clone());
 
             if let Some(existing) = self.http_routes.get(&route) {
-                return Err(FrameworkError::new(
-                    409,
+                return Err(FrameworkError::conflict(
                     "route_collision",
                     format!(
                         "HTTP route {} {} is already registered by operation '{existing}'",
@@ -883,12 +1174,43 @@ impl Default for Application {
 // ============================================================
 
 #[derive(Debug, Clone)]
+pub struct SecurityScheme {
+    pub name: String,
+    pub scheme: String,
+    pub bearer_format: Option<String>,
+    pub description: Option<String>,
+}
+
+impl SecurityScheme {
+    pub fn bearer(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            scheme: "bearer".into(),
+            bearer_format: None,
+            description: None,
+        }
+    }
+
+    pub fn bearer_format(mut self, value: impl Into<String>) -> Self {
+        self.bearer_format = Some(value.into());
+        self
+    }
+
+    pub fn description(mut self, value: impl Into<String>) -> Self {
+        self.description = Some(value.into());
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct DocsConfig {
     pub title: String,
     pub version: String,
     pub openapi_path: String,
     pub docs_path: String,
     pub server_url: String,
+    pub security_schemes: Vec<SecurityScheme>,
+    pub default_security: Option<String>,
 }
 
 impl DocsConfig {
@@ -899,6 +1221,8 @@ impl DocsConfig {
             openapi_path: "/openapi.json".into(),
             docs_path: "/docs".into(),
             server_url: "/".into(),
+            security_schemes: Vec::new(),
+            default_security: None,
         }
     }
 
@@ -914,6 +1238,22 @@ impl DocsConfig {
 
     pub fn server_url(mut self, url: impl Into<String>) -> Self {
         self.server_url = url.into();
+        self
+    }
+
+    pub fn security_scheme(mut self, scheme: SecurityScheme) -> Self {
+        if self.default_security.is_none() {
+            self.default_security = Some(scheme.name.clone());
+        }
+        self.security_schemes.push(scheme);
+        self
+    }
+
+    pub fn bearer_auth(mut self, scheme: SecurityScheme) -> Self {
+        let name = scheme.name.clone();
+        self.security_schemes.retain(|s| s.name != name);
+        self.security_schemes.push(scheme);
+        self.default_security = Some(name);
         self
     }
 }
@@ -986,7 +1326,7 @@ impl HttpServer {
             }
         }
 
-        let global_policies = Arc::new(self.app.policies);
+        let global_middleware = Arc::new(self.app.middlewares);
         let state = Arc::new(self.app.state);
         let body_limit = self.body_limit;
         let timeout = self.timeout;
@@ -996,14 +1336,14 @@ impl HttpServer {
         let registered_paths: std::collections::HashSet<String> = routes.keys().cloned().collect();
         for (path, operations) in routes {
             let operations = Arc::new(operations);
-            let global_policies = Arc::clone(&global_policies);
+            let global_middleware = Arc::clone(&global_middleware);
             let state = Arc::clone(&state);
             let cancelled = cancelled.clone();
 
             let handler = move |AxumPath(path_params): AxumPath<HashMap<String, String>>,
                                 request: HttpRequest<AxumBody>| {
                 let operations = Arc::clone(&operations);
-                let global_policies = Arc::clone(&global_policies);
+                let global_middleware = Arc::clone(&global_middleware);
                 let state = Arc::clone(&state);
                 let cancelled = cancelled.clone();
 
@@ -1037,9 +1377,10 @@ impl HttpServer {
                     let bytes = match to_bytes(body, body_limit).await {
                         Ok(bytes) => bytes,
                         Err(error) => {
-                            return error_response(FrameworkError::bad_request(format!(
+                            return FrameworkError::bad_request(format!(
                                 "Invalid request body: {error}"
-                            )));
+                            ))
+                            .into_response();
                         }
                     };
 
@@ -1063,14 +1404,13 @@ impl HttpServer {
                     let request_id = ctx.request_id;
                     let operation_id = ctx.operation_id.clone();
                     let started = tokio::time::Instant::now();
-                    let invoke = operation.invoke(ctx, request, &global_policies);
+                    let invoke = operation.invoke(ctx, request, &global_middleware);
 
                     let result = match timeout {
                         Some(duration) => tokio::time::timeout(duration, invoke)
                             .await
                             .unwrap_or_else(|_| {
-                                Err(FrameworkError::new(
-                                    504,
+                                Err(FrameworkError::gateway_timeout(
                                     "request_timeout",
                                     "Request timed out",
                                 ))
@@ -1078,10 +1418,14 @@ impl HttpServer {
                         None => invoke.await,
                     };
 
-                    let response = match result {
+                    let mut response = match result {
                         Ok(output) => operation_response(output),
-                        Err(error) => error_response(error),
+                        Err(mut error) => {
+                            error.details.insert("request_id".into(), json!(request_id));
+                            error.into_response()
+                        }
                     };
+                    with_request_id(&mut response, request_id);
                     eprintln!(
                         "request_id={} operation_id={} status={} elapsed_ms={}",
                         request_id,
@@ -1100,7 +1444,10 @@ impl HttpServer {
             let openapi_path = cfg.openapi_path.clone();
             let docs_path = cfg.docs_path.clone();
             if registered_paths.contains(&openapi_path) {
-                eprintln!("docs: skipping {} (conflicts with an existing route)", openapi_path);
+                eprintln!(
+                    "docs: skipping {} (conflicts with an existing route)",
+                    openapi_path
+                );
             } else {
                 let spec_for_route = spec.clone();
                 router = router.route(
@@ -1112,7 +1459,10 @@ impl HttpServer {
                 );
             }
             if registered_paths.contains(&docs_path) {
-                eprintln!("docs: skipping {} (conflicts with an existing route)", docs_path);
+                eprintln!(
+                    "docs: skipping {} (conflicts with an existing route)",
+                    docs_path
+                );
             } else {
                 let openapi_path_for_ui = openapi_path.clone();
                 router = router.route(
@@ -1151,11 +1501,7 @@ impl HttpServer {
 
     /// Serves until `signal` resolves, then stops accepting connections,
     /// waits for in-flight requests, and marks [`Context::is_cancelled`].
-    pub async fn serve_with_shutdown<F>(
-        self,
-        address: SocketAddr,
-        signal: F,
-    ) -> std::io::Result<()>
+    pub async fn serve_with_shutdown<F>(self, address: SocketAddr, signal: F) -> std::io::Result<()>
     where
         F: Future<Output = ()> + Send + 'static,
     {
@@ -1176,7 +1522,9 @@ impl HttpServer {
     }
 }
 
-fn schema_properties(schema: &Value) -> (BTreeMap<String, Value>, std::collections::BTreeSet<String>) {
+fn schema_properties(
+    schema: &Value,
+) -> (BTreeMap<String, Value>, std::collections::BTreeSet<String>) {
     let props = schema
         .get("properties")
         .and_then(|v| v.as_object())
@@ -1185,7 +1533,11 @@ fn schema_properties(schema: &Value) -> (BTreeMap<String, Value>, std::collectio
     let required = schema
         .get("required")
         .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
         .unwrap_or_default();
     (props, required)
 }
@@ -1219,7 +1571,8 @@ fn hoist_schema(schema: &Value, components: &mut BTreeMap<String, Value>) -> Val
                 rewrite_refs(&mut def);
                 // hoist nested defs inside def
                 if let Some(inner) = def.as_object_mut() {
-                    if let Some(nested) = inner.remove("$defs").and_then(|d| d.as_object().cloned()) {
+                    if let Some(nested) = inner.remove("$defs").and_then(|d| d.as_object().cloned())
+                    {
                         for (n, mut nd) in nested {
                             rewrite_refs(&mut nd);
                             components.entry(n).or_insert(nd);
@@ -1249,23 +1602,65 @@ fn schema_component_ref(schema: &Value, components: &mut BTreeMap<String, Value>
 fn build_openapi(docs: &[OperationDoc], config: &DocsConfig) -> Value {
     let mut paths: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
     let mut components: BTreeMap<String, Value> = BTreeMap::new();
+    let mut security_schemes = serde_json::Map::new();
+    let mut global_security: Vec<Value> = Vec::new();
+
+    for security in &config.security_schemes {
+        let mut scheme = serde_json::Map::new();
+        scheme.insert("type".into(), Value::String("http".into()));
+        scheme.insert("scheme".into(), Value::String(security.scheme.clone()));
+        if let Some(format) = &security.bearer_format {
+            scheme.insert("bearerFormat".into(), Value::String(format.clone()));
+        }
+        if let Some(description) = &security.description {
+            scheme.insert("description".into(), Value::String(description.clone()));
+        }
+        security_schemes.insert(security.name.clone(), Value::Object(scheme));
+    }
+    if let Some(default_name) = &config.default_security {
+        let mut req = serde_json::Map::new();
+        req.insert(default_name.clone(), Value::Array(Vec::new()));
+        global_security.push(Value::Object(req));
+    }
+
     components.insert(
         "FrameworkError".into(),
         json!({
             "type": "object",
             "properties": {
                 "code": {"type": "string"},
-                "message": {"type": "string"}
+                "message": {"type": "string"},
+                "request_id": {"type": "string", "format": "uuid"},
+                "errors": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "field": {"type": "string"},
+                            "message": {"type": "string"}
+                        },
+                        "required": ["field", "message"]
+                    }
+                }
             },
-            "required": ["code", "message"]
+            "required": ["code", "message"],
+            "additionalProperties": true
         }),
     );
 
-    for doc in docs.iter().filter(|d| d.path.is_some() && d.method.is_some()) {
+    for doc in docs
+        .iter()
+        .filter(|d| d.path.is_some() && d.method.is_some())
+    {
         let path = doc.path.clone().unwrap();
         let method = doc.method.clone().unwrap().to_lowercase();
         let mut op = serde_json::Map::new();
         op.insert("operationId".into(), Value::String(doc.id.clone()));
+        op.insert(
+            "x-operation-kind".into(),
+            Value::String(doc.kind.to_string()),
+        );
+        op.insert("x-public".into(), Value::Bool(doc.is_public));
         if let Some(summary) = &doc.summary {
             op.insert("summary".into(), Value::String(summary.clone()));
         }
@@ -1288,7 +1683,10 @@ fn build_openapi(docs: &[OperationDoc], config: &DocsConfig) -> Value {
             let (props, required) = schema_properties(&schema);
             for seg in path.split('/') {
                 if let Some(name) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-                    let sch = props.get(name).cloned().unwrap_or_else(|| json!({"type":"string"}));
+                    let sch = props
+                        .get(name)
+                        .cloned()
+                        .unwrap_or_else(|| json!({"type":"string"}));
                     params.push(json!({
                         "name": name,
                         "in": "path",
@@ -1331,28 +1729,73 @@ fn build_openapi(docs: &[OperationDoc], config: &DocsConfig) -> Value {
         }
 
         let mut responses = serde_json::Map::new();
-        let status = doc.response_status.to_string();
-        let mut ok = serde_json::Map::new();
-        ok.insert("description".into(), Value::String("Success".into()));
-        if let Some(schema) = &doc.response_schema {
-            let schema = schema_component_ref(schema, &mut components);
-            ok.insert("content".into(), json!({"application/json": {"schema": schema}}));
+        for resp in &doc.responses {
+            let mut entry = serde_json::Map::new();
+            entry.insert(
+                "description".into(),
+                Value::String(resp.description.clone()),
+            );
+            if let Some(schema) = &resp.schema {
+                let schema = schema_component_ref(schema, &mut components);
+                entry.insert(
+                    "content".into(),
+                    json!({"application/json": {"schema": schema}}),
+                );
+            } else if resp.status >= 400 {
+                entry.insert(
+                    "content".into(),
+                    json!({"application/json": {"schema": {"$ref": "#/components/schemas/FrameworkError"}}}),
+                );
+            }
+            responses.insert(resp.status.to_string(), Value::Object(entry));
         }
-        responses.insert(status, Value::Object(ok));
-        responses.insert("400".into(), json!({"description": "Bad request", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FrameworkError"}}}}));
-        responses.insert("500".into(), json!({"description": "Internal error", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/FrameworkError"}}}}));
         op.insert("responses".into(), Value::Object(responses));
 
-        paths.entry(path).or_default().insert(method, Value::Object(op));
+        if doc.is_public {
+            op.insert("security".into(), Value::Array(Vec::new()));
+        } else if !doc.security.is_empty() {
+            let mut reqs: Vec<Value> = Vec::new();
+            for name in &doc.security {
+                if name == "__global__" {
+                    // use global default; omit per-op override
+                    reqs.clear();
+                    break;
+                }
+                let mut req = serde_json::Map::new();
+                req.insert(name.clone(), Value::Array(Vec::new()));
+                reqs.push(Value::Object(req));
+            }
+            if !reqs.is_empty() {
+                op.insert("security".into(), Value::Array(reqs));
+            }
+        }
+
+        paths
+            .entry(path)
+            .or_default()
+            .insert(method, Value::Object(op));
     }
 
-    json!({
-        "openapi": "3.1.0",
-        "info": {"title": config.title, "version": config.version},
-        "servers": [{"url": config.server_url}],
-        "paths": paths,
-        "components": { "schemas": components }
-    })
+    let mut components_obj = serde_json::Map::new();
+    components_obj.insert("schemas".into(), json!(components));
+    if !security_schemes.is_empty() {
+        components_obj.insert("securitySchemes".into(), Value::Object(security_schemes));
+    }
+
+    let mut spec = serde_json::Map::new();
+    spec.insert("openapi".into(), Value::String("3.1.0".into()));
+    spec.insert(
+        "info".into(),
+        json!({"title": config.title, "version": config.version}),
+    );
+    spec.insert("servers".into(), json!([{"url": config.server_url}]));
+    spec.insert("paths".into(), json!(paths));
+    spec.insert("components".into(), Value::Object(components_obj));
+    if !global_security.is_empty() {
+        spec.insert("security".into(), Value::Array(global_security));
+    }
+
+    Value::Object(spec)
 }
 
 pub fn render_openapi_json(docs: &[OperationDoc], config: &DocsConfig) -> String {
@@ -1421,7 +1864,8 @@ impl DocsServer {
 }
 
 fn docs_html(openapi_path: &str) -> String {
-    format!(r#"<!doctype html>
+    format!(
+        r##"<!doctype html>
 <html>
   <head>
     <meta charset="utf-8" />
@@ -1432,8 +1876,29 @@ fn docs_html(openapi_path: &str) -> String {
   <body>
     <script id="api-reference" data-url="{openapi_path}"></script>
     <script src="https://cdn.jsdelivr.net/npm/@scalar/api-reference"></script>
+    <script>
+      // Scalar stores client auth state in local storage. This forwards the
+      // token from the public /auth/token response into Scalar's auth store.
+      const originalFetch = window.fetch.bind(window);
+      window.fetch = async (...args) => {{
+        const response = await originalFetch(...args);
+        try {{
+          const req = args[0];
+          const url = typeof req === 'string' ? req : req.url;
+          if (url.includes('/auth/token') && response.ok) {{
+            const body = await response.clone().json();
+            if (body && typeof body.token === 'string') {{
+              localStorage.setItem('scalar_auth_bearerAuth', JSON.stringify({{ token: body.token }}));
+              localStorage.setItem('selectedSecuritySchemes', JSON.stringify(['bearerAuth']));
+            }}
+          }}
+        }} catch (_) {{}}
+        return response;
+      }};
+    </script>
   </body>
-</html>"#)
+</html>"##
+    )
 }
 
 // ============================================================
@@ -1517,10 +1982,15 @@ where
         } else {
             serde_json::from_slice::<B>(&parts.body)
         }
-        .map_err(|error| FrameworkError::bad_request(format!("Invalid JSON body: {error}")))?;
+        .map_err(|error| {
+            FrameworkError::bad_request(format!("Invalid JSON body: {error}")).caused_by(error)
+        })?;
 
         let query = serde_urlencoded::from_str::<Q>(parts.query.as_deref().unwrap_or("")).map_err(
-            |error| FrameworkError::bad_request(format!("Invalid query parameters: {error}")),
+            |error| {
+                FrameworkError::bad_request(format!("Invalid query parameters: {error}"))
+                    .caused_by(error)
+            },
         )?;
 
         // Path captures arrive decoded as a map. Re-encode so the
@@ -1528,9 +1998,11 @@ where
         // (numbers, booleans, enums) it uses for query parameters.
         let encoded_path = serde_urlencoded::to_string(&parts.path).map_err(|error| {
             FrameworkError::internal(format!("Failed to encode path parameters: {error}"))
+                .caused_by(error)
         })?;
         let path = serde_urlencoded::from_str::<P>(&encoded_path).map_err(|error| {
             FrameworkError::bad_request(format!("Invalid path parameters: {error}"))
+                .caused_by(error)
         })?;
 
         Ok(Request { body, query, path })
@@ -1563,17 +2035,32 @@ fn operation_response(response: OperationResponse) -> Response {
     out
 }
 
-fn error_response(error: FrameworkError) -> Response {
-    let status = StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+fn validate_operation_id(id: &str) -> FrameworkResult<()> {
+    let valid = !id.is_empty()
+        && !id.starts_with('.')
+        && !id.ends_with('.')
+        && !id.contains("..")
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '-'));
 
-    (
-        status,
-        Json(json!({
-            "code": error.code,
-            "message": error.message
-        })),
-    )
-        .into_response()
+    if !valid {
+        return Err(FrameworkError::new(
+            400,
+            "invalid_operation_id",
+            format!(
+                "Operation id '{id}' is invalid; use lowercase dot-separated segments with [a-z0-9._-]"
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
+fn with_request_id(response: &mut Response, request_id: Uuid) {
+    let value =
+        HeaderValue::from_str(&request_id.to_string()).expect("request id is a valid header value");
+    response.headers_mut().insert("x-request-id", value);
 }
 
 // ============================================================
@@ -1584,9 +2071,10 @@ pub mod prelude {
     pub use crate::{
         Accepted, Application, Body, BodyPath, BodyQuery, Context, Created, DocsConfig, DocsServer,
         Empty, FrameworkError, FrameworkResult, FromRequest, Handler, HttpMethod, HttpServer,
-        IntoOperationResponse, NoContent, Operation, OperationDef, OperationDoc, OperationInfo,
-        OperationResponse, Path, Principal, Query, QueryPath, Request, RequestParts, Tenant,
-        WithHeaders, WithStatus, policy,
+        IntoOperationResponse, Middleware, Next, NoContent, Operation, OperationDef, OperationDoc,
+        OperationInfo, OperationKind, OperationResponse, Path, Principal, Query, QueryPath,
+        Request, RequestParts, ResponseSpec, SecurityScheme, Tenant, WithHeaders, log_middleware,
+        middleware, policy, request_id_middleware, require_authenticated, require_tenant,
     };
     pub use schemars::JsonSchema;
 }
@@ -1809,5 +2297,226 @@ mod tests {
             Request::<Empty, SearchQuery>::from_request(parts(b"", Some("limit=abc"))).unwrap_err();
 
         assert_eq!(error.status, 400);
+        assert!(StdError::source(&error).is_some());
+    }
+
+    #[tokio::test]
+    async fn error_response_carries_headers_details_and_source() {
+        let error = FrameworkError::unauthorized("invalid token")
+            .header("www-authenticate", "Bearer")
+            .unwrap()
+            .detail("hint", json!("use a tenant token"))
+            .caused_by(std::io::Error::other("token store unavailable"));
+
+        assert_eq!(
+            StdError::source(&error).unwrap().to_string(),
+            "token store unavailable"
+        );
+
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(response.headers()["www-authenticate"], "Bearer");
+
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "unauthorized");
+        assert_eq!(body["message"], "invalid token");
+        assert_eq!(body["hint"], "use a tenant token");
+    }
+
+    #[test]
+    fn validation_errors_build_a_structured_422() {
+        let error = FrameworkError::validation_errors([("title", "is required")]);
+
+        assert_eq!(error.status, 422);
+        assert_eq!(error.code, "validation_failed");
+        assert_eq!(error.details["errors"][0]["field"], "title");
+        assert_eq!(error.details["errors"][0]["message"], "is required");
+    }
+
+    #[tokio::test]
+    async fn error_details_cannot_override_code_and_message() {
+        let error = FrameworkError::not_found("missing")
+            .detail("code", json!("spoofed"))
+            .detail("message", json!("spoofed"));
+        let response = error.into_response();
+
+        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["code"], "not_found");
+        assert_eq!(body["message"], "missing");
+    }
+
+    #[test]
+    fn request_id_is_added_to_success_and_failure_responses() {
+        let request_id = Uuid::new_v4();
+        let expected = request_id.to_string();
+
+        let mut success = operation_response(OperationResponse::new(
+            StatusCode::OK,
+            Some(json!({ "ok": true })),
+        ));
+        with_request_id(&mut success, request_id);
+
+        let mut failure = FrameworkError::not_found("missing").into_response();
+        with_request_id(&mut failure, request_id);
+
+        assert_eq!(success.headers()["x-request-id"], expected);
+        assert_eq!(failure.headers()["x-request-id"], expected);
+    }
+
+    #[derive(Serialize, JsonSchema)]
+    struct DocOut {
+        ok: bool,
+    }
+
+    struct DocOp;
+    impl Operation for DocOp {
+        type Input = Body<Empty>;
+        type Output = DocOut;
+    }
+    struct DocHandler;
+    #[async_trait]
+    impl Handler<DocOp> for DocHandler {
+        async fn handle(&self, _ctx: &Context, _input: Body<Empty>) -> FrameworkResult<DocOut> {
+            Ok(DocOut { ok: true })
+        }
+    }
+
+    #[tokio::test]
+    async fn middleware_runs_around_the_handler_and_sees_the_result() {
+        let calls = Arc::new(RwLock::new(Vec::new()));
+
+        let calls_outer = calls.clone();
+        let outer = middleware(move |_info, ctx, next| {
+            let calls = calls_outer.clone();
+            Box::pin(async move {
+                calls.write().unwrap().push("global.before");
+                let mut result = next(ctx).await;
+                if let Ok(response) = &mut result {
+                    response.status = StatusCode::ACCEPTED;
+                    response
+                        .headers
+                        .insert("x-after", "global".parse().unwrap());
+                }
+                calls.write().unwrap().push("global.after");
+                result
+            })
+        });
+
+        let calls_inner = calls.clone();
+        let inner = middleware(move |_info, ctx, next| {
+            let calls = calls_inner.clone();
+            Box::pin(async move {
+                calls.write().unwrap().push("op.before");
+                let result = next(ctx).await;
+                calls.write().unwrap().push("op.after");
+                result
+            })
+        });
+
+        let mut app = Application::new();
+        app.around(move |info, ctx, next| {
+            let outer = outer.clone();
+            Box::pin(async move { outer(info, ctx, next).await })
+        });
+        app.command(
+            echo("items.echo", HttpMethod::Post, "/items").middleware(inner),
+            EchoHandler,
+        )
+        .unwrap();
+
+        let operation = &app.operations[0];
+        let global_middleware = &app.middlewares;
+        let ctx = Context::new("items.echo");
+        let result = operation
+            .invoke(ctx, parts(b"{}", None), global_middleware)
+            .await
+            .unwrap();
+
+        assert_eq!(result.status, StatusCode::ACCEPTED);
+        assert_eq!(result.headers["x-after"], "global");
+        assert_eq!(
+            *calls.read().unwrap(),
+            ["global.before", "op.before", "op.after", "global.after"]
+        );
+    }
+
+    #[test]
+    fn openapi_includes_security_and_explicit_responses() {
+        let mut app = Application::new();
+        app.query(
+            OperationDef::<DocOp>::new("items.list")
+                .http(HttpMethod::Get, "/items")
+                .secured_by("bearerAuth")
+                .response(401, "Unauthorized")
+                .response(403, "Forbidden"),
+            DocHandler,
+        )
+        .unwrap();
+        app.public_query(
+            OperationDef::<DocOp>::new("health").http(HttpMethod::Get, "/health"),
+            DocHandler,
+        )
+        .unwrap();
+
+        let spec = app.openapi(
+            &DocsConfig::new("T", "1").bearer_auth(
+                SecurityScheme::bearer("bearerAuth")
+                    .bearer_format("JWT")
+                    .description("token"),
+            ),
+        );
+
+        let schemes = &spec["components"]["securitySchemes"]["bearerAuth"];
+        assert_eq!(schemes["type"], "http");
+        assert_eq!(schemes["scheme"], "bearer");
+        assert_eq!(schemes["bearerFormat"], "JWT");
+
+        let op = &spec["paths"]["/items"]["get"];
+        assert_eq!(op["security"][0]["bearerAuth"], json!([]));
+        assert!(op["responses"].get("200").is_some());
+        assert!(op["responses"].get("401").is_some());
+        assert!(op["responses"].get("403").is_some());
+        assert!(op["responses"].get("500").is_none()); // not hardcoded
+
+        let public = &spec["paths"]["/health"]["get"];
+        assert_eq!(public["security"], json!([]));
+        assert!(public["responses"].get("400").is_none());
+    }
+
+    #[derive(Serialize, JsonSchema)]
+    struct CreatedBody {
+        id: u64,
+    }
+    struct CreatedOp;
+    impl Operation for CreatedOp {
+        type Input = Body<Empty>;
+        type Output = Created<CreatedBody>;
+    }
+    struct CreatedHandler;
+    #[async_trait]
+    impl Handler<CreatedOp> for CreatedHandler {
+        async fn handle(
+            &self,
+            _ctx: &Context,
+            _input: Body<Empty>,
+        ) -> FrameworkResult<Created<CreatedBody>> {
+            Ok(Created(CreatedBody { id: 1 }))
+        }
+    }
+
+    #[test]
+    fn openapi_uses_typed_response_status() {
+        let mut app = Application::new();
+        app.command(
+            OperationDef::<CreatedOp>::new("items.create").http(HttpMethod::Post, "/items"),
+            CreatedHandler,
+        )
+        .unwrap();
+        let spec = app.openapi(&DocsConfig::new("T", "1"));
+        let responses = &spec["paths"]["/items"]["post"]["responses"];
+        assert!(responses.get("201").is_some());
+        assert!(responses.get("200").is_none());
     }
 }
