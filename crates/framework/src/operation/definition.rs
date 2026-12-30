@@ -1,11 +1,7 @@
-use std::{any::TypeId, future::Future, marker::PhantomData, pin::Pin};
+use std::{any::TypeId, marker::PhantomData};
 
+use crate::middleware::Middleware;
 use crate::operation::{Operation, OperationInfo};
-use crate::{
-    context::Context,
-    error::FrameworkResult,
-    middleware::{Middleware, policy},
-};
 
 use super::binding::TransportBindings;
 
@@ -58,25 +54,9 @@ impl<O: Operation> OperationDef<O> {
         self
     }
 
-    /// Around-middleware: can inspect/replace the result and run code after the handler.
+    /// Around-middleware: can run before/after the handler, inspect/replace the result, or short-circuit.
     pub fn middleware(mut self, mw: Middleware) -> Self {
         self.middlewares.push(mw);
-        self
-    }
-
-    /// Before-only hook (back-compat). Returning `Err` short-circuits.
-    pub fn policy<F>(mut self, f: F) -> Self
-    where
-        F: for<'a> Fn(
-                &'a OperationInfo,
-                &'a Context,
-            )
-                -> Pin<Box<dyn Future<Output = FrameworkResult<()>> + Send + 'a>>
-            + Send
-            + Sync
-            + 'static,
-    {
-        self.middlewares.push(policy(f));
         self
     }
 

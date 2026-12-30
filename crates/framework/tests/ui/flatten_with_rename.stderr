@@ -1,0 +1,13 @@
+error: `#[serde(flatten)]` fields may not declare `rename` or `alias`
+ --> tests/ui/flatten_with_rename.rs:6:5
+  |
+6 |     page: PageParams,
+  |     ^^^^
+
+warning: unused import: `PageParams`
+ --> tests/ui/flatten_with_rename.rs:1:17
+  |
+1 | use framework::{PageParams, operation_input};
+  |                 ^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

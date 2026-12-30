@@ -1,0 +1,5 @@
+error: `#[http(form)]` is not supported in the flat input model yet
+ --> tests/ui/unsupported_form.rs:5:12
+  |
+5 |     #[http(form)]
+  |            ^^^^

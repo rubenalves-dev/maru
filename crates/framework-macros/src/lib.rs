@@ -87,6 +87,8 @@ struct FieldMeta {
     wire_name: String,
     aliases: Vec<String>,
     source: Option<Ident>,
+    flatten: bool,
+    ty: syn::Type,
 }
 
 fn expand(options: MacroOptions, mut input: DeriveInput) -> TokenStream {
@@ -170,22 +172,34 @@ fn expand(options: MacroOptions, mut input: DeriveInput) -> TokenStream {
         }
     }
 
-    let items = entries.iter().map(|entry| {
-        let name = &entry.name;
-        let wire_name = &entry.wire_name;
-        let aliases = &entry.aliases;
+    let stmts = entries.iter().map(|entry| {
         let source_expr = match &entry.source {
             Some(source) => {
                 quote!(::core::option::Option::Some(#framework_path::InputSource::#source))
             }
             None => quote!(::core::option::Option::None),
         };
-        quote! {
-            #framework_path::InputField {
-                name: #name.to_string(),
-                wire_name: #wire_name.to_string(),
-                aliases: ::std::vec![ #( #aliases.to_string() ),* ],
-                source: #source_expr,
+        if entry.flatten {
+            let ty = &entry.ty;
+            quote! {
+                for mut inner in <#ty as #framework_path::OperationInput>::input_fields() {
+                    if inner.source.is_none() {
+                        inner.source = #source_expr;
+                    }
+                    fields.push(inner);
+                }
+            }
+        } else {
+            let name = &entry.name;
+            let wire_name = &entry.wire_name;
+            let aliases = &entry.aliases;
+            quote! {
+                fields.push(#framework_path::InputField {
+                    name: #name.to_string(),
+                    wire_name: #wire_name.to_string(),
+                    aliases: ::std::vec![ #( #aliases.to_string() ),* ],
+                    source: #source_expr,
+                });
             }
         }
     });
@@ -204,6 +218,14 @@ fn expand(options: MacroOptions, mut input: DeriveInput) -> TokenStream {
     where_clause.predicates.push(syn::parse_quote!(
         #self_ty: #serde_path::de::DeserializeOwned + #schemars_path::JsonSchema
     ));
+    for entry in &entries {
+        if entry.flatten {
+            let ty = &entry.ty;
+            where_clause
+                .predicates
+                .push(syn::parse_quote!(#ty: #framework_path::OperationInput));
+        }
+    }
     if derives_validate {
         where_clause
             .predicates
@@ -216,9 +238,9 @@ fn expand(options: MacroOptions, mut input: DeriveInput) -> TokenStream {
 
         impl #impl_generics #framework_path::OperationInput for #ident #ty_generics #where_clause {
             fn input_fields() -> ::std::vec::Vec<#framework_path::InputField> {
-                ::std::vec![
-                    #( #items ),*
-                ]
+                let mut fields = ::std::vec::Vec::new();
+                #( #stmts )*
+                fields
             }
 
             fn validate_input(&self, prefix: &str) -> #framework_path::FrameworkResult<()> {
@@ -266,7 +288,13 @@ fn collect_named_fields(
             }
         }
 
-        let (explicit_rename, aliases) = parse_field_serde_names(&field.attrs)?;
+        let (explicit_rename, aliases, flatten) = parse_field_serde_names(&field.attrs)?;
+        if flatten && (explicit_rename.is_some() || !aliases.is_empty()) {
+            return Err(syn::Error::new_spanned(
+                field_ident,
+                "`#[serde(flatten)]` fields may not declare `rename` or `alias`",
+            ));
+        }
         if source.as_ref().is_some_and(|s| s == "Path") && !aliases.is_empty() {
             return Err(syn::Error::new_spanned(
                 field_ident,
@@ -278,20 +306,22 @@ fn collect_named_fields(
             .or_else(|| rename_all.map(|rule| apply_rename_all(&name, rule)))
             .unwrap_or_else(|| name.clone());
 
-        if !seen_wire_names.insert(wire_name.clone()) {
-            return Err(syn::Error::new_spanned(
-                field_ident,
-                format!("duplicate wire name `{wire_name}` in `#[operation_input]` struct"),
-            ));
-        }
-        for alias in &aliases {
-            if !seen_wire_names.insert(alias.clone()) {
+        if !flatten {
+            if !seen_wire_names.insert(wire_name.clone()) {
                 return Err(syn::Error::new_spanned(
                     field_ident,
-                    format!(
-                        "wire name or alias `{alias}` collides with another field in `#[operation_input]` struct"
-                    ),
+                    format!("duplicate wire name `{wire_name}` in `#[operation_input]` struct"),
                 ));
+            }
+            for alias in &aliases {
+                if !seen_wire_names.insert(alias.clone()) {
+                    return Err(syn::Error::new_spanned(
+                        field_ident,
+                        format!(
+                            "wire name or alias `{alias}` collides with another field in `#[operation_input]` struct"
+                        ),
+                    ));
+                }
             }
         }
 
@@ -300,6 +330,8 @@ fn collect_named_fields(
             wire_name,
             aliases,
             source,
+            flatten,
+            ty: field.ty.clone(),
         });
     }
 
@@ -413,16 +445,21 @@ fn parse_container_rename_all(attrs: &[Attribute]) -> syn::Result<Option<String>
     Ok(rename_all)
 }
 
-fn parse_field_serde_names(attrs: &[Attribute]) -> syn::Result<(Option<String>, Vec<String>)> {
+fn parse_field_serde_names(
+    attrs: &[Attribute],
+) -> syn::Result<(Option<String>, Vec<String>, bool)> {
     let mut rename: Option<String> = None;
     let mut aliases: Vec<String> = Vec::new();
+    let mut flatten = false;
 
     for attr in attrs {
         if !attr.path().is_ident("serde") {
             continue;
         }
         attr.parse_nested_meta(|meta| {
-            if meta.path.is_ident("rename") {
+            if meta.path.is_ident("flatten") {
+                flatten = true;
+            } else if meta.path.is_ident("rename") {
                 if meta.input.peek(Token![=]) {
                     let value: LitStr = meta.value()?.parse()?;
                     rename = Some(value.value());
@@ -454,7 +491,7 @@ fn parse_field_serde_names(attrs: &[Attribute]) -> syn::Result<(Option<String>, 
         })?;
     }
 
-    Ok((rename, aliases))
+    Ok((rename, aliases, flatten))
 }
 
 fn is_supported_rename_all(rule: &str) -> bool {

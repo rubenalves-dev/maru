@@ -1,0 +1,5 @@
+error: wire name or alias `id` collides with another field in `#[operation_input]` struct
+ --> tests/ui/duplicate_wire_name.rs:8:5
+  |
+8 |     issue_id: u64,
+  |     ^^^^^^^^

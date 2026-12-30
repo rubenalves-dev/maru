@@ -1,4 +1,4 @@
-use std::{any::TypeId, sync::Arc};
+use std::sync::Arc;
 
 use axum::http::{Extensions, HeaderMap, HeaderName, HeaderValue, Method};
 use uuid::Uuid;
@@ -14,7 +14,6 @@ pub struct ContextBuilder {
     headers: HeaderMap,
     extensions: Extensions,
     state: StateMap,
-    required_state: Vec<(TypeId, &'static str)>,
     deadline: Option<tokio::time::Instant>,
 }
 
@@ -29,7 +28,6 @@ impl ContextBuilder {
             headers: HeaderMap::new(),
             extensions: Extensions::new(),
             state: StateMap::default(),
-            required_state: Vec::new(),
             deadline: None,
         }
     }
@@ -68,19 +66,6 @@ impl ContextBuilder {
 
     pub fn state<T: Send + Sync + 'static>(mut self, value: T) -> Self {
         self.state.insert(value);
-        self.required_state
-            .push((TypeId::of::<T>(), std::any::type_name::<T>()));
-        self
-    }
-
-    /// Declares that state of type `T` must be present in the built context.
-    ///
-    /// Unlike [`ContextBuilder::state`], this does not insert a value; use it
-    /// together with `state(...)` for the type (in any order) or `build()`
-    /// panics naming the missing type.
-    pub fn require_state<T: Send + Sync + 'static>(mut self) -> Self {
-        self.required_state
-            .push((TypeId::of::<T>(), std::any::type_name::<T>()));
         self
     }
 
@@ -98,11 +83,6 @@ impl ContextBuilder {
     }
 
     pub fn build(self) -> Context {
-        for (tid, name) in &self.required_state {
-            if !self.state.contains(*tid) {
-                panic!("missing required state type: {name}");
-            }
-        }
         let token = CancellationToken::new();
         Context::with_request(
             self.request_id,

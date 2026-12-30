@@ -164,34 +164,6 @@ fn with_state_after_clone_shadows_only_that_context() {
 }
 
 #[test]
-#[should_panic(expected = "missing required state type:")]
-fn context_builder_require_state_without_value_panics() {
-    struct Needed;
-
-    let _ctx = Context::builder("items.get")
-        .require_state::<Needed>()
-        .build();
-}
-
-#[test]
-fn context_builder_require_state_satisfied_by_state_in_any_order() {
-    #[derive(PartialEq, Debug)]
-    struct Counter(u32);
-
-    let ctx = Context::builder("items.get")
-        .require_state::<Counter>()
-        .state(Counter(3))
-        .build();
-    assert_eq!(ctx.state::<Counter>().unwrap(), &Counter(3));
-
-    let ctx = Context::builder("items.get")
-        .state(Counter(4))
-        .require_state::<Counter>()
-        .build();
-    assert_eq!(ctx.state::<Counter>().unwrap(), &Counter(4));
-}
-
-#[test]
 fn validate_state_reports_missing_required_state() {
     struct RequiredStore;
 

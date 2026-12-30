@@ -228,7 +228,15 @@ fn field_schema<'a>(schema: &'a Value, name: &str) -> Result<&'a Value, Framewor
 }
 
 fn string_to_json(schema: &Value, value: &str) -> Result<Value, FrameworkError> {
-    match schema.get("type").and_then(|t| t.as_str()) {
+    let schema_type = match schema.get("type") {
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|t| *t != "null"),
+        _ => None,
+    };
+    match schema_type {
         Some("integer") => match value.parse::<u64>() {
             Ok(number) => Ok(Value::Number(serde_json::Number::from(number))),
             Err(_) => Ok(Value::String(value.to_string())),

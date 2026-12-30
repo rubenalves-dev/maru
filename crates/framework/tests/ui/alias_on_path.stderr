@@ -1,0 +1,5 @@
+error: `#[http(path)]` fields may not declare `#[serde(alias = ...)]`
+ --> tests/ui/alias_on_path.rs:7:5
+  |
+7 |     project_id: u64,
+  |     ^^^^^^^^^^

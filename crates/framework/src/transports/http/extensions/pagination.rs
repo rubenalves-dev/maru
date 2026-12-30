@@ -1,24 +1,13 @@
 use std::ops::Range;
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
-use serde_json::{Map as JsonMap, Value};
+use serde::Serialize;
 use validator::Validate;
 
 use crate::{
     context::Context,
     error::{FrameworkError, FrameworkResult},
-    operation::input::{
-        InputField, OperationBody, OperationInput, combine_input_validation, validate_path_input,
-    },
-    transports::http::{
-        docs::schema_properties,
-        request::{
-            Empty, FromRequest, RequestParts, RequestSchema, flatten_validation_errors, parse_path,
-            parse_query, schema_for_type,
-        },
-        response::WithHeaders,
-    },
+    transports::http::{request::flatten_validation_errors, response::WithHeaders},
 };
 
 pub const DEFAULT_PAGE_LIMIT: usize = 20;
@@ -91,23 +80,17 @@ impl<T> Page<T> {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize, JsonSchema, Validate)]
+/// Reusable pagination fields that can be embedded directly into any flat
+/// `#[operation_input]` query struct via `#[serde(flatten)]` (and
+/// `#[validate(nested)]` when validating).
+#[crate::operation_input]
+#[derive(Debug, Clone, Default, Validate)]
 pub struct PageParams {
     #[validate(range(min = 1, max = 200))]
     pub limit: Option<usize>,
     #[validate(range(min = 0))]
     pub offset: Option<usize>,
     pub cursor: Option<String>,
-}
-
-impl OperationInput for PageParams {
-    fn input_fields() -> Vec<InputField> {
-        Vec::new()
-    }
-
-    fn validate_input(&self, prefix: &str) -> FrameworkResult<()> {
-        crate::validate_operation_input(self, prefix)
-    }
 }
 
 impl PageParams {
@@ -145,140 +128,6 @@ impl PageParams {
         let start = self.offset_or_zero().min(total);
         let end = start.saturating_add(limit).min(total);
         start..end
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct PageQuery<T> {
-    pub query: T,
-    pub page: PageParams,
-}
-
-#[derive(Debug, Clone)]
-pub struct PageQueryPath<T, P> {
-    pub query: T,
-    pub page: PageParams,
-    pub path: P,
-}
-
-impl<T> FromRequest for PageQuery<T>
-where
-    T: OperationInput + 'static,
-{
-    fn from_request(parts: RequestParts) -> FrameworkResult<Self> {
-        let query = parse_query::<T>(&parts)?;
-        let page = parse_query::<PageParams>(&parts)?;
-        validate_paged(&query, &page, None::<&Empty>)?;
-        Ok(Self { query, page })
-    }
-
-    fn request_schema() -> RequestSchema {
-        RequestSchema {
-            body: None,
-            query: merge_page_schema::<T>(),
-            path: None,
-            body_media_type: None,
-        }
-    }
-}
-
-impl<T> OperationBody for PageQuery<T>
-where
-    T: OperationInput + 'static,
-{
-    fn validate_http_binding(
-        _method: crate::transports::http::binding::HttpMethod,
-        route_path: &str,
-    ) -> Result<(), String> {
-        validate_path_input::<Empty>(route_path)
-    }
-}
-
-impl<T, P> FromRequest for PageQueryPath<T, P>
-where
-    T: OperationInput + 'static,
-    P: OperationInput + 'static,
-{
-    fn from_request(parts: RequestParts) -> FrameworkResult<Self> {
-        let query = parse_query::<T>(&parts)?;
-        let page = parse_query::<PageParams>(&parts)?;
-        let path = parse_path::<P>(&parts)?;
-        validate_paged(&query, &page, Some(&path))?;
-        Ok(Self { query, page, path })
-    }
-
-    fn request_schema() -> RequestSchema {
-        RequestSchema {
-            body: None,
-            query: merge_page_schema::<T>(),
-            path: schema_for_type::<P>(),
-            body_media_type: None,
-        }
-    }
-}
-
-impl<T, P> OperationBody for PageQueryPath<T, P>
-where
-    T: OperationInput + 'static,
-    P: OperationInput + 'static,
-{
-    fn validate_http_binding(
-        _method: crate::transports::http::binding::HttpMethod,
-        route_path: &str,
-    ) -> Result<(), String> {
-        validate_path_input::<P>(route_path)
-    }
-}
-
-fn validate_paged<Q, P>(query: &Q, page: &PageParams, path: Option<&P>) -> FrameworkResult<()>
-where
-    Q: OperationInput,
-    P: OperationInput,
-{
-    let mut validations = vec![query.validate_input("query"), page.validate_input("query")];
-    if let Some(path) = path {
-        validations.push(path.validate_input("path"));
-    }
-    combine_input_validation(validations)
-}
-
-fn merge_page_schema<T: JsonSchema + 'static>() -> Option<Value> {
-    let page_schema = schema_for_type::<PageParams>();
-    let query_schema = schema_for_type::<T>();
-    match (query_schema, page_schema) {
-        (None, page) => page,
-        (Some(query), None) => Some(query),
-        (Some(mut query), Some(page)) => {
-            merge_object_schema(&mut query, &page);
-            Some(query)
-        }
-    }
-}
-
-fn merge_object_schema(base: &mut Value, extra: &Value) {
-    let Some(base_obj) = base.as_object_mut() else {
-        return;
-    };
-    let (extra_props, extra_required) = schema_properties(extra);
-    let props = base_obj
-        .entry("properties")
-        .or_insert_with(|| Value::Object(JsonMap::new()));
-    if let Some(props) = props.as_object_mut() {
-        for (name, schema) in extra_props {
-            props.entry(name).or_insert(schema);
-        }
-    }
-    if !extra_required.is_empty() {
-        let required = base_obj
-            .entry("required")
-            .or_insert_with(|| Value::Array(Vec::new()));
-        if let Some(required) = required.as_array_mut() {
-            for name in extra_required {
-                if !required.iter().any(|v| v.as_str() == Some(name.as_str())) {
-                    required.push(Value::String(name));
-                }
-            }
-        }
     }
 }
 
@@ -437,49 +286,54 @@ mod tests {
         assert!(!link.contains("old"));
     }
 
-    #[derive(Debug, Deserialize, JsonSchema, Validate)]
+    #[crate::operation_input]
+    #[derive(Debug, Validate)]
     struct Filter {
         status: Option<String>,
-    }
-
-    impl OperationInput for Filter {
-        fn input_fields() -> Vec<InputField> {
-            Vec::new()
-        }
-
-        fn validate_input(&self, prefix: &str) -> FrameworkResult<()> {
-            crate::validate_operation_input(self, prefix)
-        }
+        #[validate(nested)]
+        #[serde(flatten)]
+        page: PageParams,
     }
 
     #[test]
-    fn page_query_extractor_ignores_filter_fields_in_page() {
+    fn flattened_page_params_parse_in_single_pass() {
+        use crate::transports::http::binding::HttpMethod;
+        use crate::transports::http::request::{FromRequest, RequestParts};
+
         let parts = RequestParts::new(
             Vec::new(),
             Some("status=open&limit=5&offset=1".into()),
             std::collections::HashMap::new(),
         );
-        let input = PageQuery::<Filter>::from_request(parts).unwrap();
-        assert_eq!(input.query.status.as_deref(), Some("open"));
+        let input = Filter::from_operation_request(parts, HttpMethod::Get, Some("/items")).unwrap();
+        assert_eq!(input.status.as_deref(), Some("open"));
         assert_eq!(input.page.limit, Some(5));
         assert_eq!(input.page.offset, Some(1));
     }
 
     #[test]
-    fn page_query_rejects_invalid_limit() {
+    fn flattened_page_params_reject_invalid_limit() {
+        use crate::transports::http::binding::HttpMethod;
+        use crate::transports::http::request::{FromRequest, RequestParts};
+
         let parts = RequestParts::new(
             Vec::new(),
             Some("limit=0".into()),
             std::collections::HashMap::new(),
         );
-        let error = PageQuery::<Filter>::from_request(parts).err().unwrap();
+        let error = Filter::from_operation_request(parts, HttpMethod::Get, Some("/items"))
+            .err()
+            .unwrap();
         assert_eq!(error.status, 422);
         assert_eq!(error.code, "validation_failed");
     }
 
     #[test]
-    fn page_query_schema_merges_query_and_pagination() {
-        let schema = <PageQuery<Filter> as FromRequest>::request_schema()
+    fn flattened_page_params_schema_includes_filter_and_pagination() {
+        use crate::transports::http::binding::HttpMethod;
+        use crate::transports::http::request::FromRequest;
+
+        let schema = Filter::request_schema_for_operation(HttpMethod::Get, Some("/items"))
             .query
             .unwrap();
         let props = schema["properties"].as_object().unwrap();

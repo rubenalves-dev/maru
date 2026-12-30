@@ -4,7 +4,7 @@ use axum::http::Method;
 use schemars::JsonSchema;
 
 use crate::{
-    operation::{Operation, OperationDef},
+    operation::{Operation, OperationDef, OperationKind},
     transports::http::{request::schema_for_type, response::ResponseSpec},
 };
 
@@ -29,6 +29,18 @@ impl HttpMethod {
             Self::Delete => *method == Method::DELETE,
             Self::Head => *method == Method::HEAD,
             Self::Options => *method == Method::OPTIONS,
+        }
+    }
+
+    /// Single source of truth for which HTTP methods are valid for an [`OperationKind`]:
+    /// - [`OperationKind::Command`]: `POST`, `PUT`, `PATCH`, `DELETE`
+    /// - [`OperationKind::Query`]: `GET`, `HEAD`, `OPTIONS`
+    pub fn allows_kind(self, kind: OperationKind) -> bool {
+        match kind {
+            OperationKind::Command => {
+                matches!(self, Self::Post | Self::Put | Self::Patch | Self::Delete)
+            }
+            OperationKind::Query => matches!(self, Self::Get | Self::Head | Self::Options),
         }
     }
 }

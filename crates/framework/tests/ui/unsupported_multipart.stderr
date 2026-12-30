@@ -1,0 +1,5 @@
+error: `#[http(multipart)]` is not supported in the flat input model yet
+ --> tests/ui/unsupported_multipart.rs:5:12
+  |
+5 |     #[http(multipart)]
+  |            ^^^^^^^^^

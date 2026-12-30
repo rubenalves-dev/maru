@@ -21,38 +21,14 @@ pub(crate) type BoxFuture<'a> =
 /// Continuation: run the rest of the chain (remaining middleware + handler).
 pub type Next<'a> = Box<dyn FnOnce(Context) -> BoxFuture<'a> + Send + 'a>;
 
-/// Around-middleware. Receives the context and a `next` continuation.
+/// Around-middleware. Receives the operation info, context, and a `next` continuation.
 /// May run code before/after `next`, inspect or replace the result, or short-circuit.
 pub type Middleware =
     Arc<dyn for<'a> Fn(&'a OperationInfo, Context, Next<'a>) -> BoxFuture<'a> + Send + Sync>;
-
-/// Back-compat alias: a before-only policy is a middleware that short-circuits on error.
-pub type Policy = Middleware;
 
 pub fn middleware<F>(f: F) -> Middleware
 where
     F: for<'a> Fn(&'a OperationInfo, Context, Next<'a>) -> BoxFuture<'a> + Send + Sync + 'static,
 {
     Arc::new(f)
-}
-
-/// A before-hook. Runs before the handler; returning `Err` short-circuits.
-pub fn policy<F>(f: F) -> Policy
-where
-    F: for<'a> Fn(
-            &'a OperationInfo,
-            &'a Context,
-        ) -> Pin<Box<dyn Future<Output = FrameworkResult<()>> + Send + 'a>>
-        + Send
-        + Sync
-        + 'static,
-{
-    let f = Arc::new(f);
-    middleware(move |info, ctx, next| {
-        let f = f.clone();
-        Box::pin(async move {
-            f(info, &ctx).await?;
-            next(ctx).await
-        })
-    })
 }

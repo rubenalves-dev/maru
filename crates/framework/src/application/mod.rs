@@ -1,9 +1,9 @@
-use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
+use std::{collections::HashMap, sync::Arc};
 
 use crate::{
     context::{Context, StateMap},
     error::{FrameworkError, FrameworkResult},
-    middleware::{BoxFuture, Middleware, Next, middleware, policy},
+    middleware::{BoxFuture, Middleware, Next, middleware},
     operation::input::OperationBody,
     operation::{Handler, Operation, OperationDef, OperationInfo, OperationKind},
     transports::http::{binding::HttpMethod, response::IntoOperationResponse},
@@ -86,22 +86,14 @@ impl Application {
         self
     }
 
-    /// Global before-hook (back-compat). Runs before every operation; `Err` short-circuits.
-    pub fn middleware<F>(&mut self, f: F) -> &mut Self
-    where
-        F: for<'a> Fn(
-                &'a OperationInfo,
-                &'a Context,
-            )
-                -> Pin<Box<dyn Future<Output = FrameworkResult<()>> + Send + 'a>>
-            + Send
-            + Sync
-            + 'static,
-    {
-        self.middlewares.push(policy(f));
-        self
-    }
-
+    /// Registers an authenticated command operation.
+    ///
+    /// Rules enforced at registration:
+    /// - Operation ID must be non-empty, contain only `[a-z0-9._-]`, have no
+    ///   leading/trailing `.`, and no `..`, and be unique across the application.
+    /// - HTTP method (when bound) must satisfy [`HttpMethod::allows_kind`] for
+    ///   [`OperationKind::Command`] (`POST`, `PUT`, `PATCH`, `DELETE`).
+    /// - `(method, path)` must be unique across registered HTTP routes.
     pub fn command<O, H>(
         &mut self,
         definition: OperationDef<O>,
@@ -194,17 +186,7 @@ impl Application {
                 )
             })?;
 
-            let compatible = match kind {
-                OperationKind::Command => matches!(
-                    http.method,
-                    HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch | HttpMethod::Delete
-                ),
-                OperationKind::Query => matches!(
-                    http.method,
-                    HttpMethod::Get | HttpMethod::Head | HttpMethod::Options
-                ),
-            };
-            if !compatible {
+            if !http.method.allows_kind(kind) {
                 return Err(FrameworkError::new(
                     400,
                     "invalid_operation_http",

@@ -8,8 +8,8 @@ mod openapi;
 mod server;
 mod ui;
 
+pub(crate) use openapi::build_openapi;
 pub use openapi::{OperationDoc, render_openapi_json};
-pub(crate) use openapi::{build_openapi, schema_properties};
 pub use server::DocsServer;
 pub use ui::{DocsPage, DocsUi};
 pub(crate) use ui::{docs_asset_path_allowed, docs_asset_response, render_docs_page};

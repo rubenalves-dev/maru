@@ -16,10 +16,10 @@ pub use dev::{DevTui, Endpoint};
 pub use error::{FrameworkError, FrameworkResult};
 pub use framework_macros::operation_input;
 pub use middleware::{
-    CookieFallback, LimitOutcome, Middleware, MissingKey, Next, Policy, RateLimitConfig,
-    RateLimitDecision, RateLimitKey, RateLimitKeyFn, RateLimitPolicy, RateLimiter,
-    TokenBucketLimiter, bearer_auth, log_middleware, middleware, policy, rate_limit,
-    rate_limit_with, request_id_middleware, require_authenticated, require_role, require_tenant,
+    CookieFallback, LimitOutcome, Middleware, MissingKey, Next, RateLimitConfig, RateLimitDecision,
+    RateLimitKey, RateLimitKeyFn, RateLimitPolicy, RateLimiter, TokenBucketLimiter, bearer_auth,
+    log_middleware, middleware, rate_limit, rate_limit_with, request_id_middleware,
+    require_authenticated, require_role, require_tenant,
 };
 pub use operation::input::{
     InputField, InputSource, InputTable, OperationBody, OperationInput, ResolvedInputField,
@@ -33,8 +33,8 @@ pub use transports::http::{
     IDEMPOTENCY_KEY_HEADER, IDEMPOTENT_REPLAY_HEADER, IdempotencyKey, Idempotent,
     IntoOperationResponse, MAX_IDEMPOTENCY_KEY_LEN, MAX_PAGE_LIMIT, Multipart, MultipartBody,
     MultipartBodyPath, MultipartBodyQuery, MultipartRequest, NoContent, OperationDoc,
-    OperationResponse, Page, PageParams, PageQuery, PageQueryPath, Path, Query, QueryPath,
-    REQUEST_ID_HEADER, Raw, RawBody, RawPath, RawQuery, RawRequest, Request, RequestMetrics,
-    RequestObserver, RequestParts, RequestSchema, ResponseSpec, SecurityScheme, UploadedFile,
-    WithHeaders, cursor_link_header, offset_link_header, render_openapi_json,
+    OperationResponse, Page, PageParams, Path, Query, QueryPath, REQUEST_ID_HEADER, Raw, RawBody,
+    RawPath, RawQuery, RawRequest, Request, RequestMetrics, RequestObserver, RequestParts,
+    RequestSchema, ResponseSpec, SecurityScheme, UploadedFile, WithHeaders, cursor_link_header,
+    offset_link_header, render_openapi_json,
 };

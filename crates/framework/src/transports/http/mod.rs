@@ -15,8 +15,8 @@ pub use docs::{
 };
 pub use extensions::{
     DEFAULT_PAGE_LIMIT, IDEMPOTENCY_KEY_HEADER, IDEMPOTENT_REPLAY_HEADER, IdempotencyKey,
-    Idempotent, MAX_IDEMPOTENCY_KEY_LEN, MAX_PAGE_LIMIT, Page, PageParams, PageQuery,
-    PageQueryPath, cursor_link_header, offset_link_header,
+    Idempotent, MAX_IDEMPOTENCY_KEY_LEN, MAX_PAGE_LIMIT, Page, PageParams, cursor_link_header,
+    offset_link_header,
 };
 pub use request::{
     Body, BodyPath, BodyQuery, Empty, FormBody, FormBodyPath, FormBodyQuery, FormQueryPath,

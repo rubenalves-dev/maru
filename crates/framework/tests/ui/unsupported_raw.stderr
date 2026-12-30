@@ -1,0 +1,5 @@
+error: `#[http(raw)]` is not supported in the flat input model yet
+ --> tests/ui/unsupported_raw.rs:5:12
+  |
+5 |     #[http(raw)]
+  |            ^^^

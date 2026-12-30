@@ -151,6 +151,11 @@ where
     }
 }
 
+/// Validates an operation ID used as the registry key, OpenAPI `operationId`,
+/// and dev TUI label.
+///
+/// Grammar: non-empty, ASCII lowercase letters, digits, `.`, `_`, or `-`;
+/// no leading/trailing `.` and no consecutive `..`.
 pub(crate) fn validate_operation_id(id: &str) -> FrameworkResult<()> {
     let valid = !id.is_empty()
         && !id.starts_with('.')
