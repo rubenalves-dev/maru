@@ -8,6 +8,8 @@ use crate::{context::Context, error::FrameworkResult};
 mod binding;
 mod definition;
 
+pub mod input;
+
 pub use definition::OperationDef;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,12 +1,11 @@
-use schemars::JsonSchema;
-use serde::de::DeserializeOwned;
-use validator::Validate;
-
 use crate::error::{FrameworkError, FrameworkResult};
+use crate::operation::input::{
+    OperationBody, OperationInput, combine_input_validation, validate_path_input,
+};
 
 use super::{
     Empty, FromRequest, RequestParts, RequestSchema, ensure_media_type, parse_path, parse_query,
-    schema_for_type, validate_sources,
+    schema_for_type,
 };
 
 /// Read a URL-encoded (`application/x-www-form-urlencoded`) body.
@@ -28,9 +27,9 @@ pub type FormQueryPath<Q, P> = FormRequest<Empty, Q, P>;
 
 impl<B, Q, P> FromRequest for FormRequest<B, Q, P>
 where
-    B: DeserializeOwned + JsonSchema + Validate + 'static,
-    Q: DeserializeOwned + JsonSchema + Validate + 'static,
-    P: DeserializeOwned + JsonSchema + Validate + 'static,
+    B: OperationInput + 'static,
+    Q: OperationInput + 'static,
+    P: OperationInput + 'static,
 {
     fn from_request(parts: RequestParts) -> FrameworkResult<Self> {
         ensure_media_type(&parts, "application/x-www-form-urlencoded", false)?;
@@ -39,7 +38,11 @@ where
         })?;
         let query = parse_query::<Q>(&parts)?;
         let path = parse_path::<P>(&parts)?;
-        validate_sources(&body, &query, &path)?;
+        combine_input_validation([
+            body.validate_input("body"),
+            query.validate_input("query"),
+            path.validate_input("path"),
+        ])?;
         Ok(FormRequest { body, query, path })
     }
 
@@ -50,5 +53,19 @@ where
             path: schema_for_type::<P>(),
             body_media_type: Some("application/x-www-form-urlencoded"),
         }
+    }
+}
+
+impl<B, Q, P> OperationBody for FormRequest<B, Q, P>
+where
+    B: OperationInput + 'static,
+    Q: OperationInput + 'static,
+    P: OperationInput + 'static,
+{
+    fn validate_http_binding(
+        _method: crate::transports::http::binding::HttpMethod,
+        route_path: &str,
+    ) -> Result<(), String> {
+        validate_path_input::<P>(route_path)
     }
 }

@@ -4,10 +4,9 @@ use crate::{
     context::{Context, StateMap},
     error::{FrameworkError, FrameworkResult},
     middleware::{BoxFuture, Middleware, Next, middleware, policy},
+    operation::input::OperationBody,
     operation::{Handler, Operation, OperationDef, OperationInfo, OperationKind},
-    transports::http::{
-        binding::HttpMethod, request::FromRequest, response::IntoOperationResponse,
-    },
+    transports::http::{binding::HttpMethod, response::IntoOperationResponse},
 };
 
 pub(crate) mod registry;
@@ -111,7 +110,7 @@ impl Application {
     where
         O: Operation,
         H: Handler<O>,
-        O::Input: FromRequest,
+        O::Input: OperationBody,
         O::Output: IntoOperationResponse,
     {
         self.register(definition, handler, OperationKind::Command, false)
@@ -125,7 +124,7 @@ impl Application {
     where
         O: Operation,
         H: Handler<O>,
-        O::Input: FromRequest,
+        O::Input: OperationBody,
         O::Output: IntoOperationResponse,
     {
         self.register(definition, handler, OperationKind::Query, false)
@@ -139,7 +138,7 @@ impl Application {
     where
         O: Operation,
         H: Handler<O>,
-        O::Input: FromRequest,
+        O::Input: OperationBody,
         O::Output: IntoOperationResponse,
     {
         self.register(definition, handler, OperationKind::Command, true)
@@ -153,7 +152,7 @@ impl Application {
     where
         O: Operation,
         H: Handler<O>,
-        O::Input: FromRequest,
+        O::Input: OperationBody,
         O::Output: IntoOperationResponse,
     {
         self.register(definition, handler, OperationKind::Query, true)
@@ -169,7 +168,7 @@ impl Application {
     where
         O: Operation,
         H: Handler<O>,
-        O::Input: FromRequest,
+        O::Input: OperationBody,
         O::Output: IntoOperationResponse,
     {
         let id = definition.info.id.clone();
@@ -187,6 +186,14 @@ impl Application {
 
         let http = definition.http_config().cloned();
         if let Some(http) = &http {
+            O::Input::validate_http_binding(http.method, &http.path).map_err(|error| {
+                FrameworkError::new(
+                    400,
+                    "invalid_operation_input",
+                    format!("Operation '{id}' has invalid HTTP input: {error}"),
+                )
+            })?;
+
             let compatible = match kind {
                 OperationKind::Command => matches!(
                     http.method,

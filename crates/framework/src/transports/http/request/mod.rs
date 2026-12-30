@@ -3,11 +3,14 @@ use std::collections::HashMap;
 use axum::http::{HeaderMap, header::CONTENT_TYPE};
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 use validator::{Validate, ValidationErrors};
 
 use crate::error::FrameworkResult;
+use crate::operation::input::{
+    InputField, OperationBody, OperationInput, combine_input_validation, validate_path_input,
+};
+use crate::transports::http::binding::HttpMethod;
 
 mod decoding;
 mod form;
@@ -16,7 +19,7 @@ mod raw;
 
 pub(crate) use decoding::{
     decode_json, ensure_media_type, flatten_validation_errors, parse_path, parse_query,
-    schema_for_type, validate_sources,
+    schema_for_type,
 };
 pub use form::{FormBody, FormBodyPath, FormBodyQuery, FormQueryPath, FormRequest};
 pub use multipart::{
@@ -26,6 +29,12 @@ pub use raw::{Raw, RawBody, RawPath, RawQuery, RawRequest};
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, JsonSchema)]
 pub struct Empty {}
+
+impl OperationInput for Empty {
+    fn input_fields() -> Vec<InputField> {
+        Vec::new()
+    }
+}
 
 impl Validate for Empty {
     fn validate(&self) -> Result<(), ValidationErrors> {
@@ -108,22 +117,46 @@ pub struct RequestSchema {
 /// Deserializes a typed [`Request`] from its raw sources.
 pub trait FromRequest: Sized {
     fn from_request(parts: RequestParts) -> FrameworkResult<Self>;
+
+    /// Extract this input with the operation's HTTP method and route.
+    /// Non-flat request wrappers keep their regular source-based behavior.
+    fn from_operation_request(
+        parts: RequestParts,
+        _method: HttpMethod,
+        _route_path: Option<&str>,
+    ) -> FrameworkResult<Self> {
+        Self::from_request(parts)
+    }
+
     fn request_schema() -> RequestSchema {
         RequestSchema::default()
+    }
+
+    /// Build the request schema for a specific HTTP operation.
+    /// Non-flat request wrappers keep their regular source-based schema.
+    fn request_schema_for_operation(
+        _method: HttpMethod,
+        _route_path: Option<&str>,
+    ) -> RequestSchema {
+        Self::request_schema()
     }
 }
 
 impl<B, Q, P> FromRequest for Request<B, Q, P>
 where
-    B: DeserializeOwned + JsonSchema + Validate + 'static,
-    Q: DeserializeOwned + JsonSchema + Validate + 'static,
-    P: DeserializeOwned + JsonSchema + Validate + 'static,
+    B: OperationInput + 'static,
+    Q: OperationInput + 'static,
+    P: OperationInput + 'static,
 {
     fn from_request(parts: RequestParts) -> FrameworkResult<Self> {
         let body = decode_json::<B>(&parts)?;
         let query = parse_query::<Q>(&parts)?;
         let path = parse_path::<P>(&parts)?;
-        validate_sources(&body, &query, &path)?;
+        combine_input_validation([
+            body.validate_input("body"),
+            query.validate_input("query"),
+            path.validate_input("path"),
+        ])?;
         Ok(Request { body, query, path })
     }
 
@@ -134,5 +167,16 @@ where
             path: schema_for_type::<P>(),
             body_media_type: Some("application/json"),
         }
+    }
+}
+
+impl<B, Q, P> OperationBody for Request<B, Q, P>
+where
+    B: OperationInput + 'static,
+    Q: OperationInput + 'static,
+    P: OperationInput + 'static,
+{
+    fn validate_http_binding(_method: HttpMethod, route_path: &str) -> Result<(), String> {
+        validate_path_input::<P>(route_path)
     }
 }

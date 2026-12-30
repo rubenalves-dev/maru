@@ -1,7 +1,7 @@
 use schemars::{JsonSchema, schema_for};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use validator::{Validate, ValidationError, ValidationErrors, ValidationErrorsKind};
+use validator::{ValidationError, ValidationErrors, ValidationErrorsKind};
 
 use crate::error::{FrameworkError, FrameworkResult};
 
@@ -115,29 +115,6 @@ where
     serde_urlencoded::from_str::<P>(&encoded_path).map_err(|error| {
         FrameworkError::bad_request(format!("Invalid path parameters: {error}")).caused_by(error)
     })
-}
-
-pub(crate) fn validate_sources<B, Q, P>(body: &B, query: &Q, path: &P) -> FrameworkResult<()>
-where
-    B: Validate,
-    Q: Validate,
-    P: Validate,
-{
-    let mut errors = Vec::new();
-    if let Err(error) = body.validate() {
-        flatten_validation_errors(error, "body", &mut errors);
-    }
-    if let Err(error) = query.validate() {
-        flatten_validation_errors(error, "query", &mut errors);
-    }
-    if let Err(error) = path.validate() {
-        flatten_validation_errors(error, "path", &mut errors);
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(FrameworkError::validation_errors(errors))
-    }
 }
 
 pub(crate) fn decode_json<B>(parts: &RequestParts) -> FrameworkResult<B>

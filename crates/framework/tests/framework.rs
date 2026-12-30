@@ -23,7 +23,8 @@ use validator::{Validate, ValidationErrors};
 
 struct Echo;
 
-#[derive(Deserialize, JsonSchema, Validate)]
+#[operation_input]
+#[derive(Validate)]
 struct EchoInput {}
 
 #[derive(Serialize, JsonSchema)]
@@ -480,33 +481,39 @@ fn operation_definition_public_flag_is_preserved() {
     assert!(app.operation_docs()[0].is_public);
 }
 
-#[derive(Debug, Deserialize, JsonSchema, Validate)]
+#[operation_input]
+#[derive(Debug, Validate)]
 struct SearchQuery {
     limit: Option<usize>,
     in_stock: Option<bool>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema, Validate)]
+#[operation_input]
+#[derive(Debug, Validate)]
 struct NumericBody {
     limit: usize,
 }
 
-#[derive(Debug, Deserialize, JsonSchema, Validate)]
+#[operation_input]
+#[derive(Debug, Validate)]
 struct SkuQuery {
     sku: Option<String>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema, Validate)]
+#[operation_input]
+#[derive(Debug, Validate)]
 struct BodyA {
     a: i32,
 }
 
-#[derive(Debug, Deserialize, JsonSchema, Validate)]
+#[operation_input]
+#[derive(Debug, Validate)]
 struct QueryA {
     a: Option<i32>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema, Validate)]
+#[operation_input]
+#[derive(Debug, Validate)]
 struct IdPath {
     id: usize,
 }
@@ -583,6 +590,12 @@ fn path_values_are_typed() {
 #[derive(Debug, Deserialize, JsonSchema)]
 struct IntList(Vec<i32>);
 
+impl OperationInput for IntList {
+    fn input_fields() -> Vec<InputField> {
+        Vec::new()
+    }
+}
+
 impl Validate for IntList {
     fn validate(&self) -> Result<(), ValidationErrors> {
         Ok(())
@@ -610,7 +623,8 @@ fn invalid_query_is_a_bad_request() {
     assert!(StdError::source(&error).is_some());
 }
 
-#[derive(Debug, Deserialize, JsonSchema, Validate)]
+#[operation_input]
+#[derive(Debug, Validate)]
 struct FormInput {
     #[validate(length(min = 2))]
     name: String,
@@ -1166,7 +1180,8 @@ fn openapi_uses_typed_response_status() {
     assert!(responses.get("200").is_none());
 }
 
-#[derive(Debug, Deserialize, JsonSchema, Validate)]
+#[operation_input]
+#[derive(Debug, Validate)]
 struct ValidatedBody {
     #[validate(length(min = 3, max = 5))]
     title: String,
@@ -1174,13 +1189,15 @@ struct ValidatedBody {
     priority: u8,
 }
 
-#[derive(Debug, Deserialize, JsonSchema, Validate)]
+#[operation_input]
+#[derive(Debug, Validate)]
 struct ValidatedQuery {
     #[validate(range(min = 1, max = 100))]
     limit: Option<usize>,
 }
 
-#[derive(Debug, Deserialize, JsonSchema, Validate)]
+#[operation_input]
+#[derive(Debug, Validate)]
 struct ValidatedPath {
     #[validate(range(min = 1, max = 9))]
     id: u64,

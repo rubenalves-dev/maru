@@ -4,7 +4,7 @@ use crate::{
     context::Context,
     error::{FrameworkError, FrameworkResult},
     middleware::{BoxFuture, Middleware, Next},
-    operation::{Handler, Operation, OperationDef, OperationInfo},
+    operation::{Handler, Operation, OperationDef, OperationInfo, input::OperationBody},
     transports::http::{
         binding::HttpConfig,
         docs::OperationDoc,
@@ -56,7 +56,7 @@ impl<O, H> ErasedOperation for RegisteredOperation<O, H>
 where
     O: Operation,
     H: Handler<O>,
-    O::Input: FromRequest,
+    O::Input: OperationBody,
     O::Output: IntoOperationResponse,
 {
     fn info(&self) -> &OperationInfo {
@@ -72,7 +72,11 @@ where
     }
 
     fn doc(&self) -> OperationDoc {
-        let schema = O::Input::request_schema();
+        let http = self.definition.http_config();
+        let schema = match http {
+            Some(http) => O::Input::request_schema_for_operation(http.method, Some(&http.path)),
+            None => O::Input::request_schema(),
+        };
         let mut responses = O::Output::response_specs();
         responses.extend(self.definition.http_responses().iter().cloned());
         if responses.is_empty() {
@@ -83,7 +87,6 @@ where
             // Back-compat: protected ops without explicit scheme fall back to global security.
             security.push("__global__".into());
         }
-        let http = self.definition.http_config();
         OperationDoc {
             id: self.definition.info.id.clone(),
             summary: self.definition.info.summary.clone(),
@@ -121,7 +124,12 @@ where
         // Core handler: parse request, run handler, convert to response.
         let handler: Next<'a> = Box::new(move |ctx: Context| {
             Box::pin(async move {
-                let input = O::Input::from_request(parts)?;
+                let input = match self.definition.http_config() {
+                    Some(http) => {
+                        O::Input::from_operation_request(parts, http.method, Some(&http.path))?
+                    }
+                    None => O::Input::from_request(parts)?,
+                };
                 let output = self.handler.handle(&ctx, input).await?;
                 output.into_operation_response()
             })

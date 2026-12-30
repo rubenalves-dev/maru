@@ -2,6 +2,7 @@ pub mod application;
 pub mod context;
 pub mod dev;
 pub mod error;
+pub mod macros;
 pub mod middleware;
 pub mod operation;
 pub mod prelude;
@@ -13,11 +14,16 @@ pub use context::{
 };
 pub use dev::{DevTui, Endpoint};
 pub use error::{FrameworkError, FrameworkResult};
+pub use framework_macros::operation_input;
 pub use middleware::{
     CookieFallback, LimitOutcome, Middleware, MissingKey, Next, Policy, RateLimitConfig,
     RateLimitDecision, RateLimitKey, RateLimitKeyFn, RateLimitPolicy, RateLimiter,
     TokenBucketLimiter, bearer_auth, log_middleware, middleware, policy, rate_limit,
     rate_limit_with, request_id_middleware, require_authenticated, require_role, require_tenant,
+};
+pub use operation::input::{
+    InputField, InputSource, InputTable, OperationBody, OperationInput, ResolvedInputField,
+    resolve_input, validate_operation_input, validate_path_input,
 };
 pub use operation::{Handler, Operation, OperationDef, OperationInfo, OperationKind};
 pub use transports::http::{

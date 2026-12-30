@@ -3,6 +3,7 @@ pub mod context;
 pub mod docs;
 pub mod error;
 pub mod extensions;
+pub mod input;
 pub mod request;
 pub mod response;
 pub mod server;

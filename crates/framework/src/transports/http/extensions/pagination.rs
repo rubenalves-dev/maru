@@ -1,13 +1,16 @@
 use std::ops::Range;
 
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map as JsonMap, Value};
 use validator::Validate;
 
 use crate::{
     context::Context,
     error::{FrameworkError, FrameworkResult},
+    operation::input::{
+        InputField, OperationBody, OperationInput, combine_input_validation, validate_path_input,
+    },
     transports::http::{
         docs::schema_properties,
         request::{
@@ -97,6 +100,16 @@ pub struct PageParams {
     pub cursor: Option<String>,
 }
 
+impl OperationInput for PageParams {
+    fn input_fields() -> Vec<InputField> {
+        Vec::new()
+    }
+
+    fn validate_input(&self, prefix: &str) -> FrameworkResult<()> {
+        crate::validate_operation_input(self, prefix)
+    }
+}
+
 impl PageParams {
     pub fn from_context(ctx: &Context) -> FrameworkResult<Self> {
         let query = ctx.query().unwrap_or("");
@@ -150,7 +163,7 @@ pub struct PageQueryPath<T, P> {
 
 impl<T> FromRequest for PageQuery<T>
 where
-    T: DeserializeOwned + JsonSchema + Validate + 'static,
+    T: OperationInput + 'static,
 {
     fn from_request(parts: RequestParts) -> FrameworkResult<Self> {
         let query = parse_query::<T>(&parts)?;
@@ -169,10 +182,22 @@ where
     }
 }
 
+impl<T> OperationBody for PageQuery<T>
+where
+    T: OperationInput + 'static,
+{
+    fn validate_http_binding(
+        _method: crate::transports::http::binding::HttpMethod,
+        route_path: &str,
+    ) -> Result<(), String> {
+        validate_path_input::<Empty>(route_path)
+    }
+}
+
 impl<T, P> FromRequest for PageQueryPath<T, P>
 where
-    T: DeserializeOwned + JsonSchema + Validate + 'static,
-    P: DeserializeOwned + JsonSchema + Validate + 'static,
+    T: OperationInput + 'static,
+    P: OperationInput + 'static,
 {
     fn from_request(parts: RequestParts) -> FrameworkResult<Self> {
         let query = parse_query::<T>(&parts)?;
@@ -192,28 +217,29 @@ where
     }
 }
 
+impl<T, P> OperationBody for PageQueryPath<T, P>
+where
+    T: OperationInput + 'static,
+    P: OperationInput + 'static,
+{
+    fn validate_http_binding(
+        _method: crate::transports::http::binding::HttpMethod,
+        route_path: &str,
+    ) -> Result<(), String> {
+        validate_path_input::<P>(route_path)
+    }
+}
+
 fn validate_paged<Q, P>(query: &Q, page: &PageParams, path: Option<&P>) -> FrameworkResult<()>
 where
-    Q: Validate,
-    P: Validate,
+    Q: OperationInput,
+    P: OperationInput,
 {
-    let mut errors = Vec::new();
-    if let Err(error) = query.validate() {
-        flatten_validation_errors(error, "query", &mut errors);
+    let mut validations = vec![query.validate_input("query"), page.validate_input("query")];
+    if let Some(path) = path {
+        validations.push(path.validate_input("path"));
     }
-    if let Err(error) = page.validate() {
-        flatten_validation_errors(error, "query", &mut errors);
-    }
-    if let Some(path) = path
-        && let Err(error) = path.validate()
-    {
-        flatten_validation_errors(error, "path", &mut errors);
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(FrameworkError::validation_errors(errors))
-    }
+    combine_input_validation(validations)
 }
 
 fn merge_page_schema<T: JsonSchema + 'static>() -> Option<Value> {
@@ -414,6 +440,16 @@ mod tests {
     #[derive(Debug, Deserialize, JsonSchema, Validate)]
     struct Filter {
         status: Option<String>,
+    }
+
+    impl OperationInput for Filter {
+        fn input_fields() -> Vec<InputField> {
+            Vec::new()
+        }
+
+        fn validate_input(&self, prefix: &str) -> FrameworkResult<()> {
+            crate::validate_operation_input(self, prefix)
+        }
     }
 
     #[test]
